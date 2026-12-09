@@ -5,6 +5,8 @@ import sys
 from exchangelib import Account, Configuration, Credentials, DELEGATE, FaultTolerance
 from exchangelib.folders import Folder
 
+import ai_classifier
+
 
 MAIL_CONTAINER_CLASSES = {
     "IPF.Note",
@@ -191,27 +193,44 @@ def confirm(prompt):
     return ans == "yes"
 
 
-def cmd_delete(account, folder_name, assume_yes=False, batch_size=100):
+def cmd_delete(account, folder_name, assume_yes=False, batch_size=100, only_ids=None, classifier=None,
+               limit=None):
+    """Delete all messages in a folder, or only those in only_ids / marked DELETE by the classifier."""
     folder = find_folder_by_name(account, folder_name)
     if not folder:
         print(f"Folder not found: {folder_name}", file=sys.stderr)
         sys.exit(2)
 
-    info = scan_folder(folder, include_biggest=False)
-    if info["error"]:
-        print(f"Error in folder {folder_path(folder)}: {info['error']}", file=sys.stderr)
-        sys.exit(3)
+    if classifier is not None:
+        emails = fetch_emails(folder, limit)
+        verdicts = classifier.classify(emails)
+        ai_classifier.print_summary(emails, verdicts)
+        only_ids = {i for i, v in verdicts.items() if v["verdict"] == "DELETE"}
 
-    print(f"Target folder: {folder_path(folder)}")
-    print(f"Messages to delete: {info['count']}")
-    print(f"Total size: {human_size(info['size'])}")
+    if only_ids is not None:
+        print(f"Target folder: {folder_path(folder)}")
+        print(f"Messages marked DELETE: {len(only_ids)}")
+        if not only_ids:
+            print("Nothing to delete.")
+            return
+        question = f"Delete {len(only_ids)} selected messages from this folder?"
+    else:
+        info = scan_folder(folder, include_biggest=False)
+        if info["error"]:
+            print(f"Error in folder {folder_path(folder)}: {info['error']}", file=sys.stderr)
+            sys.exit(3)
 
-    if info["count"] == 0:
-        print("Folder is empty.")
-        return
+        print(f"Target folder: {folder_path(folder)}")
+        print(f"Messages to delete: {info['count']}")
+        print(f"Total size: {human_size(info['size'])}")
+
+        if info["count"] == 0:
+            print("Folder is empty.")
+            return
+        question = "Are you sure you want to delete ALL messages from this folder? The folder itself will be kept."
 
     if not assume_yes:
-        ok = confirm("Are you sure you want to delete ALL messages from this folder? The folder itself will be kept.")
+        ok = confirm(question)
         if not ok:
             print("Cancelled.")
             return
@@ -226,6 +245,8 @@ def cmd_delete(account, folder_name, assume_yes=False, batch_size=100):
 
     batch = []
     for item in qs:
+        if only_ids is not None and item.id not in only_ids:
+            continue
         batch.append(item)
         if len(batch) >= batch_size:
             d, e = process_delete_batch(account, batch, target_is_trash)
@@ -241,6 +262,50 @@ def cmd_delete(account, folder_name, assume_yes=False, batch_size=100):
 
     print("-" * 60)
     print(f"Done. Succeeded: {deleted}, errors: {errors}")
+
+
+def format_sender(sender):
+    if not sender:
+        return ""
+    name = getattr(sender, "name", "") or ""
+    addr = getattr(sender, "email_address", "") or ""
+    return f"{name} <{addr}>" if name and addr else (name or addr)
+
+
+def fetch_emails(folder, limit=None):
+    """Messages in the folder, newest first, as dicts for the classifier."""
+    qs = folder.all().order_by("-datetime_received").only(
+        "subject", "sender", "datetime_received", "has_attachments", "text_body")
+    if limit:
+        qs = qs[:limit]
+    emails = []
+    for item in qs:
+        if not getattr(item, "id", None):
+            continue
+        emails.append({
+            "id": item.id,
+            "sender": format_sender(getattr(item, "sender", None)),
+            "subject": getattr(item, "subject", "") or "",
+            "received": getattr(item, "datetime_received", None),
+            "has_attachments": bool(getattr(item, "has_attachments", False)),
+            "preview": (getattr(item, "text_body", "") or "")[:500],
+        })
+    return emails
+
+
+def cmd_classify(account, folder_name, classifier, output, limit=None):
+    folder = find_folder_by_name(account, folder_name)
+    if not folder:
+        print(f"Folder not found: {folder_name}", file=sys.stderr)
+        sys.exit(2)
+
+    emails = fetch_emails(folder, limit)
+    print(f"Folder: {folder_path(folder)} - {len(emails)} messages to classify")
+    verdicts = classifier.classify(emails)
+    ai_classifier.write_verdicts_csv(output, emails, verdicts)
+    ai_classifier.print_summary(emails, verdicts)
+    print(f"Verdicts written to {output}. Review or edit the 'verdict' column, then run:")
+    print(f'  delete --folder "{folder_name}" --verdicts {output}')
 
 
 def process_delete_batch(account, items, target_is_trash):
@@ -263,7 +328,7 @@ def process_delete_batch(account, items, target_is_trash):
 
 
 def main():
-    p = argparse.ArgumentParser(description="EWS mailbox size inspector")
+    p = argparse.ArgumentParser(description="EWS mailbox size audit and cleanup (optionally AI-assisted)")
     p.add_argument("--server", required=True, help="EWS URL")
     p.add_argument("--username", required=True, help="DOMAIN\\user or email")
     p.add_argument("--password", required=True, help="Password")
@@ -283,6 +348,21 @@ def main():
     d.add_argument("--folder", required=True, help='Folder name, e.g. "Deleted Items"')
     d.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
     d.add_argument("--batch-size", type=int, default=100, help="Messages per batch")
+    sel = d.add_mutually_exclusive_group()
+    sel.add_argument("--verdicts", help="Delete only messages marked DELETE in this CSV (from 'classify')")
+    sel.add_argument("--protect", action="store_true",
+                     help="No AI: delete everything except messages the protection rules keep")
+    sel.add_argument("--ai", action="store_true",
+                     help="Classify with rules + AI now and delete only messages marked DELETE")
+    d.add_argument("--limit", type=int, default=None,
+                       help="With --protect/--ai: look at only the newest N messages")
+    ai_classifier.add_ai_args(d, with_no_ai=False)
+
+    c = sub.add_parser("classify", help="Rules (+ AI unless --no-ai): write a KEEP/DELETE verdict CSV, delete nothing")
+    c.add_argument("--folder", required=True, help="Folder name or full path")
+    c.add_argument("--output", default="ews_verdicts.csv", help="CSV file to write (default ews_verdicts.csv)")
+    c.add_argument("--limit", type=int, default=None, help="Classify only the newest N messages")
+    ai_classifier.add_ai_args(c)
 
     args = p.parse_args()
 
@@ -297,8 +377,16 @@ def main():
         cmd_audit(account, args.top, args.skip_empty)
     elif args.cmd == "biggest":
         cmd_biggest(account, args.folder, args.top)
+    elif args.cmd == "classify":
+        cmd_classify(account, args.folder, ai_classifier.Classifier.from_args(args), args.output, args.limit)
     elif args.cmd == "delete":
-        cmd_delete(account, args.folder, assume_yes=args.yes, batch_size=args.batch_size)
+        cmd_delete(
+            account, args.folder, assume_yes=args.yes, batch_size=args.batch_size,
+            only_ids=ai_classifier.read_delete_ids(args.verdicts) if args.verdicts else None,
+            classifier=(ai_classifier.Classifier.from_args(args, use_ai=args.ai)
+                        if (args.ai or args.protect) else None),
+            limit=args.limit,
+        )
 
 
 if __name__ == "__main__":

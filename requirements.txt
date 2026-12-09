@@ -1,5 +1,6 @@
 # Python dependencies for exchange_ews.py and exchange_online.py
-# (deleter.gs runs in Google Apps Script and needs nothing here)
+# (deleter.gs and ai_deleter.gs run in Google Apps Script and need nothing here)
 exchangelib  # exchange_ews.py — Exchange On-Premises via EWS
-requests     # exchange_online.py — Microsoft Graph API calls
+requests     # exchange_online.py — Microsoft Graph API calls; OpenAI-compatible local models
 msal         # exchange_online.py — Microsoft Entra ID device-code login
+anthropic    # ai_classifier.py — Claude API (only needed for classify / delete --ai)

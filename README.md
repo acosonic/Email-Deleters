@@ -2,11 +2,14 @@
 
 **Email Deleters** is a small set of free, open-source **bulk email deleter** and **mailbox size audit** tools for sysadmins and power users who need a fast **inbox cleanup**:
 
-- **Gmail** — a Google Apps Script that bulk-deletes thousands of Gmail threads matching any Gmail search query.
+- **Gmail** — Google Apps Scripts that bulk-delete thousands of Gmail threads matching any Gmail search query: `deleter.gs` deletes everything that matches, `smart_deleter.gs` first keeps what your protection rules (and optionally AI) say to keep.
 - **Exchange On-Premises (EWS)** — a Python CLI that audits mailbox folder sizes, lists the largest messages and empties folders over Exchange Web Services.
 - **Exchange Online (Microsoft Graph API)** — a Python CLI that does the same for Microsoft 365 / Office 365 mailboxes, with secure device-code sign-in and no stored passwords.
+- **Both Exchange tools** can also delete selectively: keep what the protection rules match, with or without an AI classifier, and review a CSV before anything is deleted.
 
 Use it to free up mailbox quota, clear out newsletters and notifications, find which folders and attachments use the most space, or empty a huge *Deleted Items* folder that Outlook can't handle.
+
+**New: smart cleanup with or without AI.** Editable **protection rules** (senders and keywords) make sure invoices, bank statements and other important mail survive a bulk cleanup. Use the rules on their own (no AI, nothing leaves your mailbox), or add an optional **AI email classifier** that decides KEEP or DELETE for everything the rules don't cover. Use **Claude** (Claude API) or **your own local model** (Ollama, LM Studio, vLLM, llama.cpp — any OpenAI- or Anthropic-compatible endpoint). See [Smart cleanup: protection rules and AI](#smart-cleanup-protection-rules-and-ai).
 
 ---
 
@@ -18,6 +21,7 @@ Use it to free up mailbox quota, clear out newsletters and notifications, find w
 - [Gmail — `deleter.gs` (Google Apps Script)](#gmail--deletergs-google-apps-script)
 - [Exchange On-Premises — `exchange_ews.py` (EWS)](#exchange-on-premises--exchange_ewspy-ews)
 - [Exchange Online — `exchange_online.py` (Microsoft Graph API)](#exchange-online--exchange_onlinepy-microsoft-graph-api)
+- [Smart cleanup: protection rules and AI](#smart-cleanup-protection-rules-and-ai)
 - [License](#license)
 
 ---
@@ -29,17 +33,22 @@ Use it to free up mailbox quota, clear out newsletters and notifications, find w
 | `deleter.gs` | Gmail / Google Workspace | ✅ by Gmail search query (moves to Trash) | — | — | Google account (Apps Script permissions) |
 | `exchange_ews.py` | Exchange Server on-premises (EWS) | ✅ empties a folder | ✅ | ✅ | Username + password |
 | `exchange_online.py` | Exchange Online / Microsoft 365 (Graph API) | ✅ empties a folder | ✅ | ✅ | MSAL device-code flow (no stored credentials) |
+| `smart_deleter.gs` | Gmail / Google Workspace | ✅ rules only or rules + AI; labels first, then Trash | — | — | Google account (+ AI endpoint key with AI) |
+| `classify`, `delete --protect` / `--ai` | Both Exchange tools | ✅ only messages marked DELETE | — | — | as above (+ AI endpoint with AI) |
+
+`ai_classifier.py` (shared by the Exchange tools) and `protection_rules.json` (your editable keep-list) belong to the smart cleanup features.
 
 ---
 
 ## Prerequisites
 
-**Gmail (`deleter.gs`)**
+**Gmail (`deleter.gs`, `smart_deleter.gs`)**
 - A Google account and access to [Google Apps Script](https://script.google.com/). Nothing to install.
+- With AI: an API key for the Claude API, or your own model reachable over HTTPS.
 
 **Exchange tools (`exchange_ews.py`, `exchange_online.py`)**
-- Python 3.9 or newer.
-- Dependencies from `requirements.txt` (`exchangelib`, `requests`, `msal`):
+- Python 3.10 or newer.
+- Dependencies from `requirements.txt` (`exchangelib`, `requests`, `msal`, and `anthropic` — the last one is only used with the Claude API):
 
 ```bash
 git clone https://github.com/acosonic/Email-Deleters.git
@@ -51,6 +60,7 @@ pip install -r requirements.txt
 
 - **EWS:** the EWS endpoint URL of your Exchange server (usually `https://mail.example.com/EWS/Exchange.asmx`) and an account with access to the mailbox.
 - **Graph API:** an app registration in Microsoft Entra ID (Azure AD) — see [Azure app setup](#azure-app-setup).
+- **With AI (optional):** for the Claude API, sign in with `ant auth login` or set `ANTHROPIC_API_KEY`; for a local model, its URL (e.g. Ollama at `http://localhost:11434/v1`).
 
 ---
 
@@ -64,6 +74,7 @@ pip install -r requirements.txt
   - `exchange_ews.py` does a **hard delete** — the messages can't be recovered from Outlook.
   - `exchange_online.py` deletes through the Graph API; messages typically go to *Recoverable Items* and are kept only as long as your retention policy allows.
 - `delete` asks you to type `yes` before it starts. `--yes` skips that prompt — use it only in scripts you have already tested.
+- **Smart cleanup:** without AI, everything the protection rules don't match is marked for deletion; with AI, the model can be wrong. Either way, classify first, review the `cleanup-delete` label or the verdict CSV, and only then delete. With AI, the sender, subject, date and a short text preview of every email the rules don't match are sent to the AI endpoint you configure; without AI nothing leaves your mailbox.
 - `exchange_ews.py` takes the password on the command line, so it can end up in your shell history and is visible in the process list. Type it into a variable with `read -rs` to at least keep it out of history (see the example below).
 
 ---
@@ -130,7 +141,8 @@ Connects to an on-premises Exchange server via Exchange Web Services (EWS) using
 |------------|---------|--------------|
 | `audit` | `--top N`, `--skip-empty` | Lists mail folders sorted by total size, with message counts |
 | `biggest` | `--folder NAME` (required), `--top N` (default 20) | Shows the largest messages in a folder: size, attachments, received date, sender, subject |
-| `delete` | `--folder NAME` (required), `--yes`, `--batch-size N` (default 100) | Deletes all messages from a folder; the folder itself is kept |
+| `delete` | `--folder NAME` (required), `--yes`, `--batch-size N` (default 100), [`--verdicts FILE` \| `--protect` \| `--ai`] | Deletes all messages from a folder (the folder itself is kept), or only selected ones — see [Smart cleanup](#smart-cleanup-protection-rules-and-ai) |
+| `classify` | `--folder NAME` (required), `--output FILE.csv`, `--limit N`, `--no-ai` | Writes a KEEP/DELETE CSV using protection rules (and AI); deletes nothing — see [Smart cleanup](#smart-cleanup-protection-rules-and-ai) |
 
 `--folder` accepts a folder name (`Inbox`) or a full path as printed by `audit`. Only mail folders are scanned (calendar, contacts and tasks are skipped).
 
@@ -189,7 +201,8 @@ Register an Azure app with `Mail.ReadWrite` delegated permission and note the cl
 |------------|---------|--------------|
 | `audit` | `--top N` | Lists all mail folders sorted by size, with scanned and server-reported message counts |
 | `biggest` | `--folder NAME` (required), `--top N` (default 20) | Shows the largest messages in a folder: size, attachments, received date, sender, subject |
-| `delete` | `--folder NAME` (required), `--yes`, `--batch-size N` (default 100) | Deletes all messages from a folder; the folder itself is kept |
+| `delete` | `--folder NAME` (required), `--yes`, `--batch-size N` (default 100), [`--verdicts FILE` \| `--protect` \| `--ai`] | Deletes all messages from a folder (the folder itself is kept), or only selected ones — see [Smart cleanup](#smart-cleanup-protection-rules-and-ai) |
+| `classify` | `--folder NAME` (required), `--output FILE.csv`, `--limit N`, `--no-ai` | Writes a KEEP/DELETE CSV using protection rules (and AI); deletes nothing — see [Smart cleanup](#smart-cleanup-protection-rules-and-ai) |
 
 `--folder` accepts a folder display name (`Inbox`) or a full path as printed by `audit` (`Inbox/Projects`). Folder sizes are calculated by reading every message's size, so `audit` can take a while on large mailboxes.
 
@@ -218,6 +231,109 @@ python exchange_online.py delete --folder "Deleted Items"
 ```
 
 > **Warning: the delete subcommand removes email in bulk.** Run `audit` and `biggest` first.
+
+---
+
+## Smart cleanup: protection rules and AI
+
+Plain bulk delete removes everything a query or folder matches, including the bill you needed. Smart cleanup adds protection rules and a review step, and works in two modes:
+
+| Mode | What is kept | What is marked for deletion | Needs |
+|------|--------------|-----------------------------|-------|
+| **Rules only (no AI)** | Everything the protection rules match | Everything else | Nothing extra; no data leaves your mailbox |
+| **Rules + AI** | Everything the rules match, plus what the model says to KEEP | Only what the model says to DELETE | An AI endpoint (Claude API or your local model) |
+
+1. **Protection rules first** — senders and keywords from `protection_rules.json` (Gmail: the `PROTECTION_RULES` block in `smart_deleter.gs`), plus starred threads and threads with your own labels in Gmail. A match means **KEEP**, and the email is never sent to a model.
+2. **AI classifier (optional)** — everything else goes to the model in batches of 50: sender, subject, date, attachment flag and a ~300-character text preview (never the full email). The model answers KEEP or DELETE with a category and a short reason. Missing, unclear or declined answers count as **KEEP**.
+3. **You review, then delete** — Gmail gets `cleanup-keep` / `cleanup-delete` labels; Exchange gets a CSV you can edit.
+
+### Protection rules (`protection_rules.json`)
+
+```json
+{
+  "senders": ["mts", "eracun", "bancaintesa", "raiffeisen", "paypal", "anydesk billing"],
+  "subject_keywords": ["racun", "faktura", "izvod", "uplatnica", "ugovor", "invoice", "receipt"],
+  "body_keywords": [],
+  "ai_instructions": "Keep everything from my clients at example.com."
+}
+```
+
+- Matching is a case-insensitive substring match that ignores diacritics and reads Serbian Cyrillic as Latin, so `racun` matches *Račun*, *eRačun* and *Рачун*.
+- `senders` is matched against the sender name and address, `subject_keywords` against the subject, `body_keywords` against the text preview.
+- `ai_instructions` is extra guidance added to the model's prompt.
+- Use another file with `--rules my_rules.json`.
+
+### Choosing the model (rules + AI mode)
+
+| Setting | CLI option | Environment variable | Gmail (`CONFIG` or Script Property) | Default |
+|---------|------------|----------------------|-------------------------------------|---------|
+| AI on/off | `--no-ai` (classify), `--protect` vs `--ai` (delete) | `AI_PROVIDER=none` = off | `USE_AI`, or `AI_PROVIDER` = `none` | on |
+| Provider | `--ai-provider` | `AI_PROVIDER` | `PROVIDER` / `AI_PROVIDER` | `anthropic` |
+| Model | `--ai-model` | `AI_MODEL` | `MODEL` / `AI_MODEL` | `claude-opus-5-5` |
+| Endpoint | `--ai-base-url` | `AI_BASE_URL` | `BASE_URL` / `AI_BASE_URL` | Claude API |
+| API key | — | `AI_API_KEY` (or `ANTHROPIC_API_KEY`) | Script Property `AI_API_KEY` | — |
+| Effort (Claude API only) | `--ai-effort` | `AI_EFFORT` | `EFFORT` | `low` |
+| Batch size | `--ai-batch-size` | `AI_BATCH_SIZE` | `AI_BATCH_SIZE` | `50` |
+
+- `anthropic` — the Claude API (`ant auth login`, or an API key from the [Claude Console](https://console.anthropic.com/)), or any Anthropic-compatible server via `--ai-base-url http://host:port` (without `/v1`).
+- `openai` — any OpenAI-compatible server: Ollama (`http://localhost:11434/v1`), LM Studio (`http://localhost:1234/v1`), vLLM, llama.cpp server.
+- On the Claude API the tools use structured JSON output, the `effort` setting and the server-side refusal fallback. On custom endpoints they send a plain request and read the JSON answer from the text.
+- Cost on the Claude API is roughly 150 input tokens per email. A cheaper model such as `claude-haiku-5-5` is usually enough for this kind of classification; a local model costs nothing per email.
+
+### Gmail — `smart_deleter.gs`
+
+1. Create a new project at https://script.google.com/ and paste in `smart_deleter.gs`.
+2. In `CONFIG`, set `SEARCH_QUERY` and choose the mode: `USE_AI: false` (rules only) or `USE_AI: true`. Edit `PROTECTION_RULES` if needed.
+3. **With AI only — Project Settings → Script Properties:** add `AI_API_KEY`. Optionally add `AI_MODEL`, `AI_PROVIDER`, `AI_BASE_URL`. In either mode you can also set `USE_AI` (`true`/`false`) and `PROTECTION_RULES` (same JSON as `protection_rules.json`) there to change settings without editing code.
+4. With AI, run `testModel` to check the endpoint. Then run `classifyThreads`. It labels threads `cleanup-keep` / `cleanup-delete` and **deletes nothing**.
+5. Review `label:cleanup-delete` in Gmail. Remove that label (or add `cleanup-keep`) to anything you want to keep.
+6. Run `trashDeleteLabeled`. It checks the protection rules again and moves the rest to Trash.
+
+In rules-only mode no API key is needed and nothing is sent outside Gmail. Both functions schedule their own continuation before the ~6-minute Apps Script limit; `stopAll` cancels it. Threads that already have a label are skipped, so nothing is classified (or paid for) twice.
+
+> **Local model with Gmail:** Apps Script runs on Google's servers, so `localhost` is not reachable from it. Expose your local server with a tunnel (e.g. `cloudflared tunnel --url http://localhost:11434`) and set `BASE_URL` to the tunnel URL, protected with an API key. The Exchange tools run on your machine and can use `localhost` directly.
+
+### Exchange — `classify` and `delete --verdicts` / `--protect` / `--ai`
+
+Both Exchange tools get the same options. Connection options go before the subcommand, as usual.
+
+| Subcommand | Options | What it does |
+|------------|---------|--------------|
+| `classify` | `--folder NAME` (required), `--output FILE.csv`, `--limit N`, `--no-ai`, AI options | Verdict for each message (rules + AI, or rules only with `--no-ai`); writes a CSV and **deletes nothing** |
+| `delete` | `--verdicts FILE.csv` | Deletes only rows whose `verdict` column is `DELETE` (edit the CSV first if you like) |
+| `delete` | `--protect` [`--limit N`] | **No AI:** deletes everything except messages the protection rules keep |
+| `delete` | `--ai` [`--limit N`] | Classifies with rules + AI, then deletes only messages marked DELETE |
+
+`delete` always asks for confirmation unless `--yes` is given. Without `--verdicts`, `--protect` or `--ai` it deletes the whole folder, as before.
+
+Deleted messages follow the same rules as plain `delete`: moved to *Deleted Items*, or deleted when the folder is *Deleted Items*.
+
+```bash
+# Rules only, no AI: see what would be deleted, then delete it
+python exchange_online.py classify --folder "Inbox" --no-ai --output inbox_verdicts.csv
+python exchange_online.py delete --folder "Inbox" --verdicts inbox_verdicts.csv
+
+# Rules only, no AI, in one go
+python exchange_online.py delete --folder "Promotions" --protect
+
+# 1. Classify the newest 500 Inbox messages with Claude (default model)
+python exchange_online.py classify --folder "Inbox" --limit 500 --output inbox_verdicts.csv
+
+# 2. Review inbox_verdicts.csv - change DELETE to KEEP where needed - then delete only the DELETE rows
+python exchange_online.py delete --folder "Inbox" --verdicts inbox_verdicts.csv
+
+# Same with a local Ollama model, on Exchange on-premises
+python exchange_ews.py --server https://mail.example.com/EWS/Exchange.asmx \
+    --username 'DOMAIN\user' --password "$EWS_PASSWORD" --email user@example.com \
+    classify --folder "Inbox" --ai-provider openai --ai-base-url http://localhost:11434/v1 \
+    --ai-model llama3.1 --output ews_verdicts.csv
+
+# Cheaper Claude model, custom rules file, classify and delete in one go
+export AI_MODEL=claude-haiku-5-5
+python exchange_online.py delete --folder "Inbox" --ai --rules my_rules.json
+```
+
+Verdict CSV columns: `id, received, sender, subject, verdict, category, reason, source` (`source` is `rule` when the protection rules decided — kept, or not protected in rules-only mode — and `ai` when the model decided). Files matching `*_verdicts.csv` are git-ignored because they contain your email metadata.
 
 ---
 

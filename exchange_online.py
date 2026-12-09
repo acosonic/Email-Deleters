@@ -6,6 +6,8 @@ import requests
 import msal
 from collections import deque
 
+import ai_classifier
+
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 SCOPES = ["Mail.ReadWrite"]
 
@@ -64,12 +66,12 @@ class GraphClient:
         if r.status_code >= 400:
             raise RuntimeError(f"DELETE {url} failed: {r.status_code} {r.text}")
 
-    def get_all(self, path, params=None):
+    def get_all(self, path, params=None, max_items=None):
         headers = {"Authorization": f"Bearer {self.token}"}
         url = f"{GRAPH_BASE}{path}"
         out = []
 
-        while url:
+        while url and not (max_items and len(out) >= max_items):
             r = requests.get(url, headers=headers, params=params if url.startswith(GRAPH_BASE) else None, timeout=60)
             if r.status_code >= 400:
                 raise RuntimeError(f"GET {url} failed: {r.status_code} {r.text}")
@@ -78,7 +80,7 @@ class GraphClient:
             url = data.get("@odata.nextLink")
             params = None
 
-        return out
+        return out[:max_items] if max_items else out
 
 def list_all_folders(gc):
     root_folders = gc.get_all(
@@ -171,24 +173,81 @@ def confirm(prompt):
     return ans == "yes"
 
 
-def cmd_delete(gc, folder_name, assume_yes=False, batch_size=100):
+def fetch_emails(gc, folder_id, limit=None):
+    """Messages in the folder, newest first, as dicts for the classifier."""
+    messages = gc.get_all(
+        f"/me/mailFolders/{folder_id}/messages",
+        params={
+            "$top": 100,
+            "$select": "id,subject,from,receivedDateTime,hasAttachments,bodyPreview",
+            "$orderby": "receivedDateTime desc",
+        },
+        max_items=limit,
+    )
+    emails = []
+    for m in messages:
+        addr = ((m.get("from") or {}).get("emailAddress") or {})
+        name, email = addr.get("name") or "", addr.get("address") or ""
+        emails.append({
+            "id": m["id"],
+            "sender": f"{name} <{email}>" if name and email else (name or email),
+            "subject": m.get("subject") or "",
+            "received": m.get("receivedDateTime"),
+            "has_attachments": bool(m.get("hasAttachments")),
+            "preview": m.get("bodyPreview") or "",
+        })
+    return emails
+
+
+def cmd_classify(gc, folder_name, classifier, output, limit=None):
     target = find_folder_by_name(gc, folder_name)
     if not target:
         print(f"Folder not found: {folder_name}", file=sys.stderr)
         sys.exit(2)
 
-    size_bytes, msg_count = estimate_folder_size(gc, target["id"])
+    emails = fetch_emails(gc, target["id"], limit)
+    print(f"Folder: {target['_path']} - {len(emails)} messages to classify")
+    verdicts = classifier.classify(emails)
+    ai_classifier.write_verdicts_csv(output, emails, verdicts)
+    ai_classifier.print_summary(emails, verdicts)
+    print(f"Verdicts written to {output}. Review or edit the 'verdict' column, then run:")
+    print(f'  delete --folder "{folder_name}" --verdicts {output}')
 
-    print(f"Target folder: {target['_path']}")
-    print(f"Messages to delete: {msg_count}")
-    print(f"Total size: {human_size(size_bytes)}")
 
-    if msg_count == 0:
-        print("Folder is empty.")
-        return
+def cmd_delete(gc, folder_name, assume_yes=False, batch_size=100, only_ids=None, classifier=None, limit=None):
+    """Delete all messages in a folder, or only those in only_ids / marked DELETE by the classifier."""
+    target = find_folder_by_name(gc, folder_name)
+    if not target:
+        print(f"Folder not found: {folder_name}", file=sys.stderr)
+        sys.exit(2)
+
+    if classifier is not None:
+        emails = fetch_emails(gc, target["id"], limit)
+        verdicts = classifier.classify(emails)
+        ai_classifier.print_summary(emails, verdicts)
+        only_ids = {i for i, v in verdicts.items() if v["verdict"] == "DELETE"}
+
+    if only_ids is not None:
+        print(f"Target folder: {target['_path']}")
+        print(f"Messages marked DELETE: {len(only_ids)}")
+        if not only_ids:
+            print("Nothing to delete.")
+            return
+        question = f"Delete {len(only_ids)} selected messages from this folder?"
+    else:
+        size_bytes, msg_count = estimate_folder_size(gc, target["id"])
+
+        print(f"Target folder: {target['_path']}")
+        print(f"Messages to delete: {msg_count}")
+        print(f"Total size: {human_size(size_bytes)}")
+
+        if msg_count == 0:
+            print("Folder is empty.")
+            return
+        question = "Are you sure you want to delete ALL messages from this folder? The folder itself will be kept."
 
     if not assume_yes:
-        ok = confirm("Are you sure you want to delete ALL messages from this folder? The folder itself will be kept.")
+        ok = confirm(question)
         if not ok:
             print("Cancelled.")
             return
@@ -199,6 +258,8 @@ def cmd_delete(gc, folder_name, assume_yes=False, batch_size=100):
         f"/me/mailFolders/{target['id']}/messages",
         params={"$top": 200, "$select": "id,subject"}
     )
+    if only_ids is not None:
+        messages = [m for m in messages if m["id"] in only_ids]
 
     deleted = 0
     errors = 0
@@ -248,7 +309,7 @@ def show_biggest_messages(gc, folder_name, top_n=20):
         print(f"{human_size(int(m.get('size', 0))):>10}  {attach:>3}  {received}  {sender:<35}  {subject[:50]}")
 
 def main():
-    parser = argparse.ArgumentParser(description="Small Exchange Online mailbox audit tool")
+    parser = argparse.ArgumentParser(description="Exchange Online mailbox audit and cleanup (optionally AI-assisted)")
     parser.add_argument("--tenant", default=os.getenv("M365_TENANT_ID", "common"),
                         help="Tenant ID or 'common'")
     parser.add_argument("--client-id", default=os.getenv("M365_CLIENT_ID"),
@@ -266,6 +327,21 @@ def main():
     p_del.add_argument("--folder", required=True, help='Folder name or path, e.g. "Deleted Items"')
     p_del.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
     p_del.add_argument("--batch-size", type=int, default=100, help="Messages per batch")
+    sel = p_del.add_mutually_exclusive_group()
+    sel.add_argument("--verdicts", help="Delete only messages marked DELETE in this CSV (from 'classify')")
+    sel.add_argument("--protect", action="store_true",
+                     help="No AI: delete everything except messages the protection rules keep")
+    sel.add_argument("--ai", action="store_true",
+                     help="Classify with rules + AI now and delete only messages marked DELETE")
+    p_del.add_argument("--limit", type=int, default=None,
+                       help="With --protect/--ai: look at only the newest N messages")
+    ai_classifier.add_ai_args(p_del, with_no_ai=False)
+
+    p_cls = sub.add_parser("classify", help="Rules (+ AI unless --no-ai): write a KEEP/DELETE verdict CSV, delete nothing")
+    p_cls.add_argument("--folder", required=True, help="Folder path or display name")
+    p_cls.add_argument("--output", default="m365_verdicts.csv", help="CSV file to write (default m365_verdicts.csv)")
+    p_cls.add_argument("--limit", type=int, default=None, help="Classify only the newest N messages")
+    ai_classifier.add_ai_args(p_cls)
 
     args = parser.parse_args()
 
@@ -280,8 +356,16 @@ def main():
         audit_folders(gc, args.top)
     elif args.cmd == "biggest":
         show_biggest_messages(gc, args.folder, args.top)
+    elif args.cmd == "classify":
+        cmd_classify(gc, args.folder, ai_classifier.Classifier.from_args(args), args.output, args.limit)
     elif args.cmd == "delete":
-        cmd_delete(gc, args.folder, assume_yes=args.yes, batch_size=args.batch_size)
+        cmd_delete(
+            gc, args.folder, assume_yes=args.yes, batch_size=args.batch_size,
+            only_ids=ai_classifier.read_delete_ids(args.verdicts) if args.verdicts else None,
+            classifier=(ai_classifier.Classifier.from_args(args, use_ai=args.ai)
+                        if (args.ai or args.protect) else None),
+            limit=args.limit,
+        )
 
 if __name__ == "__main__":
     main()
