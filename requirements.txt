@@ -1,0 +1,5 @@
+# Python dependencies for exchange_ews.py and exchange_online.py
+# (deleter.gs runs in Google Apps Script and needs nothing here)
+exchangelib  # exchange_ews.py — Exchange On-Premises via EWS
+requests     # exchange_online.py — Microsoft Graph API calls
+msal         # exchange_online.py — Microsoft Entra ID device-code login
