@@ -272,13 +272,17 @@ Plain bulk delete removes everything a query or folder matches, including the bi
 | Model | `--ai-model` | `AI_MODEL` | `MODEL` / `AI_MODEL` | `claude-opus-5-5` |
 | Endpoint | `--ai-base-url` | `AI_BASE_URL` | `BASE_URL` / `AI_BASE_URL` | Claude API |
 | API key | — | `AI_API_KEY` (or `ANTHROPIC_API_KEY`) | Script Property `AI_API_KEY` | — |
-| Effort (Claude API only) | `--ai-effort` | `AI_EFFORT` | `EFFORT` | `low` |
+| Effort (Claude effort / OpenAI `reasoning_effort`) | `--ai-effort` | `AI_EFFORT` | `EFFORT` / `AI_EFFORT` | `low` |
+| Context length (Ollama only) | `--ai-num-ctx` | `AI_NUM_CTX` | — | server default |
+| Thinking (Ollama only) | `--ai-think` | `AI_THINK=true` | — | off |
 | Batch size | `--ai-batch-size` | `AI_BATCH_SIZE` | `AI_BATCH_SIZE` | `50` |
 
 - `anthropic` — the Claude API (`ant auth login`, or an API key from the [Claude Console](https://console.anthropic.com/)), or any Anthropic-compatible server via `--ai-base-url http://host:port` (without `/v1`).
-- `openai` — any OpenAI-compatible server: Ollama (`http://localhost:11434/v1`), LM Studio (`http://localhost:1234/v1`), vLLM, llama.cpp server.
-- On the Claude API the tools use structured JSON output, the `effort` setting and the server-side refusal fallback. On custom endpoints they send a plain request and read the JSON answer from the text.
-- Cost on the Claude API is roughly 150 input tokens per email. A cheaper model such as `claude-haiku-5-5` is usually enough for this kind of classification; a local model costs nothing per email.
+- `openai` — the OpenAI API itself (`https://api.openai.com/v1` with your OpenAI key in `AI_API_KEY`), or any OpenAI-compatible server: LM Studio (`http://localhost:1234/v1`), vLLM, llama.cpp server.
+- `ollama` (Exchange tools) — Ollama's native API (`http://localhost:11434`). Unlike Ollama's OpenAI-compatible `/v1` endpoint, it honours `--ai-num-ctx` and lets you switch thinking off (the default). Ollama's default context is small (4096), which cuts off a batch of 50 emails: use `--ai-num-ctx 16384`, or a smaller `--ai-batch-size`. Gmail can use Ollama only through the `openai` provider and `/v1`, so keep `AI_BATCH_SIZE` around 15 there.
+- On the Claude API the tools use structured JSON output, the `effort` setting and the server-side refusal fallback. On the OpenAI API they use structured JSON output and `reasoning_effort`, and skip `temperature`. If a model rejects one of these parameters, the request is retried without it. On other endpoints they send a plain request and read the JSON answer from the text.
+- Cost on a cloud API is roughly 150 input and 50 output tokens per email. Example for 13,000 emails: about $0.55 with Claude Haiku 5.5, $11 with Claude Sonnet 5.5, $22 with Claude Opus 5.5; OpenAI nano/mini models are in the $0.60–5 range depending on the model and its reasoning tokens. Check the provider's current prices.
+- A cheaper model is usually enough for this kind of classification; a local model costs nothing per email.
 
 ### Gmail — `smart_deleter.gs`
 
@@ -325,8 +329,12 @@ python exchange_online.py delete --folder "Inbox" --verdicts inbox_verdicts.csv
 # Same with a local Ollama model, on Exchange on-premises
 python exchange_ews.py --server https://mail.example.com/EWS/Exchange.asmx \
     --username 'DOMAIN\user' --password "$EWS_PASSWORD" --email user@example.com \
-    classify --folder "Inbox" --ai-provider openai --ai-base-url http://localhost:11434/v1 \
-    --ai-model llama3.1 --output ews_verdicts.csv
+    classify --folder "Inbox" --ai-provider ollama --ai-base-url http://localhost:11434 \
+    --ai-model qwen3:8b --ai-num-ctx 16384 --output ews_verdicts.csv
+
+# OpenAI API
+export AI_PROVIDER=openai AI_BASE_URL=https://api.openai.com/v1 AI_API_KEY=sk-... AI_MODEL=<model>
+python exchange_online.py classify --folder "Inbox" --limit 100 --output inbox_verdicts.csv
 
 # Cheaper Claude model, custom rules file, classify and delete in one go
 export AI_MODEL=claude-haiku-5-5

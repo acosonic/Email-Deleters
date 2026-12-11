@@ -32,11 +32,12 @@ var CONFIG = {
   // 'none'      = same as USE_AI: false.
   PROVIDER: 'anthropic',
   MODEL: 'claude-opus-5-5',
+  // OpenAI itself: PROVIDER 'openai', BASE_URL 'https://api.openai.com/v1', AI_API_KEY = your OpenAI key.
   // Empty = https://api.anthropic.com. Apps Script runs on Google's servers, so a model on your own
   // machine must be reachable from the internet, e.g. through a tunnel:
   //   anthropic: 'https://your-tunnel.example.com'      openai: 'https://your-tunnel.example.com/v1'
   BASE_URL: '',
-  EFFORT: 'low',             // Claude API only; '' = model default
+  EFFORT: 'low',             // Claude effort / OpenAI reasoning_effort; '' = model default
   AI_BATCH_SIZE: 50,         // threads per model request
 
   KEEP_LABEL: 'cleanup-keep',
@@ -230,7 +231,7 @@ function getSettings_() {
     model: props.getProperty('AI_MODEL') || CONFIG.MODEL,
     baseUrl: (props.getProperty('AI_BASE_URL') || CONFIG.BASE_URL || '').replace(/\/+$/, ''),
     apiKey: props.getProperty('AI_API_KEY') || '',
-    effort: CONFIG.EFFORT
+    effort: props.getProperty('AI_EFFORT') !== null ? props.getProperty('AI_EFFORT') : CONFIG.EFFORT
   };
 }
 
@@ -335,25 +336,45 @@ function callOpenAI_(settings, system, user) {
   if (!settings.baseUrl) throw new Error('BASE_URL is required for the openai provider.');
   var headers = {};
   if (settings.apiKey) headers.Authorization = 'Bearer ' + settings.apiKey;
-  var data = fetchJson_(settings.baseUrl + '/chat/completions', headers, {
+  var body = {
     model: settings.model,
-    temperature: 0,
     messages: [{ role: 'system', content: system }, { role: 'user', content: user }]
-  });
+  };
+  if (settings.baseUrl.indexOf('api.openai.com') !== -1) {
+    // OpenAI: guaranteed JSON shape; reasoning models reject a non-default temperature.
+    body.response_format = { type: 'json_schema', json_schema: { name: 'verdicts', strict: true, schema: RESULT_SCHEMA } };
+    if (settings.effort) body.reasoning_effort = settings.effort;
+  } else {
+    body.temperature = 0;
+  }
+  var data = fetchJson_(settings.baseUrl + '/chat/completions', headers, body,
+                        ['temperature', 'reasoning_effort', 'response_format']);
   return data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : null;
 }
 
-function fetchJson_(url, headers, body) {
-  var resp = UrlFetchApp.fetch(url, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: headers,
-    payload: JSON.stringify(body),
-    muteHttpExceptions: true
-  });
-  var code = resp.getResponseCode();
-  if (code >= 400) throw new Error('AI endpoint returned ' + code + ': ' + resp.getContentText().slice(0, 500));
-  return JSON.parse(resp.getContentText());
+/** POST JSON. If the server rejects one of `optional` parameters (HTTP 400 naming it), drop it and retry. */
+function fetchJson_(url, headers, body, optional) {
+  for (var attempt = 0; attempt < 4; attempt++) {
+    var resp = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: headers,
+      payload: JSON.stringify(body),
+      muteHttpExceptions: true
+    });
+    var code = resp.getResponseCode(), text = resp.getContentText();
+    var unsupported = code === 400 && (optional || []).filter(function (k) {
+      return body.hasOwnProperty(k) && text.indexOf(k) !== -1;
+    })[0];
+    if (unsupported) {
+      Logger.log(body.model + " does not accept '" + unsupported + "' - retrying without it.");
+      delete body[unsupported];
+      continue;
+    }
+    if (code >= 400) throw new Error('AI endpoint returned ' + code + ': ' + text.slice(0, 500));
+    return JSON.parse(text);
+  }
+  throw new Error('AI endpoint kept rejecting the request.');
 }
 
 function parseVerdicts_(text) {

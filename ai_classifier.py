@@ -10,8 +10,9 @@ Anything a rule matches is kept without asking a model.
 
 The model is configurable with CLI options or environment variables:
 
-    AI_PROVIDER   anthropic (default) | openai | none
-                  ("openai" = any OpenAI-compatible server: Ollama, LM Studio, vLLM, llama.cpp, ...;
+    AI_PROVIDER   anthropic (default) | ollama | openai | none
+                  ("ollama" = Ollama's native API, with num_ctx and thinking control;
+                   "openai" = any OpenAI-compatible server: LM Studio, vLLM, llama.cpp, ...;
                    "none" = rules only, no AI)
     AI_MODEL      model name (default claude-opus-5-5)
     AI_BASE_URL   empty = https://api.anthropic.com; for a local server e.g.
@@ -19,6 +20,8 @@ The model is configurable with CLI options or environment variables:
     AI_API_KEY    API key for the endpoint (for Anthropic, ANTHROPIC_API_KEY or an
                   `ant auth login` profile also works)
     AI_EFFORT     effort for the Claude API (default low; empty = model default)
+    AI_NUM_CTX    Ollama context length per request (e.g. 16384; empty = server default)
+    AI_THINK      Ollama: true = let thinking models think (slower); default false
 """
 
 import csv
@@ -30,6 +33,7 @@ import unicodedata
 
 DEFAULT_RULES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "protection_rules.json")
 DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
 ANTHROPIC_VERSION = "2026-10-21"
 
 # Models that accept the server-side refusal fallback (`fallbacks: "default"`).
@@ -128,12 +132,16 @@ def match_rules(rules, email):
 
 class Classifier:
     def __init__(self, provider="anthropic", model=DEFAULT_MODEL, base_url="", api_key="",
-                 effort="low", batch_size=50, rules=None):
+                 effort="low", batch_size=50, rules=None, num_ctx=None, think=False):
         self.provider = (provider or "anthropic").lower()
-        if self.provider not in ("anthropic", "openai", "none"):
-            raise ValueError("AI provider must be 'anthropic', 'openai' or 'none'")
+        if self.provider not in ("anthropic", "ollama", "openai", "none"):
+            raise ValueError("AI provider must be 'anthropic', 'ollama', 'openai' or 'none'")
+        self.num_ctx = int(num_ctx) if num_ctx else None
+        self.think = bool(think)
         self.model = model or DEFAULT_MODEL
         self.base_url = (base_url or "").rstrip("/")
+        if self.provider == "ollama":
+            self.base_url = re.sub(r"/v1$", "", self.base_url or DEFAULT_OLLAMA_URL)
         self.api_key = api_key or ""
         self.effort = effort or ""
         self.batch_size = max(1, int(batch_size))
@@ -150,6 +158,8 @@ class Classifier:
             effort=args.ai_effort,
             batch_size=args.ai_batch_size,
             rules=load_rules(args.rules),
+            num_ctx=args.ai_num_ctx,
+            think=args.ai_think,
         )
 
     @property
@@ -214,6 +224,8 @@ class Classifier:
 
         if self.provider == "anthropic":
             text = self._ask_anthropic(system, user)
+        elif self.provider == "ollama":
+            text = self._ask_ollama(system, user)
         else:
             text = self._ask_openai(system, user)
 
@@ -289,6 +301,41 @@ class Classifier:
                   file=sys.stderr)
         return "".join(b.text for b in resp.content if b.type == "text")
 
+    def _ask_ollama(self, system, user):
+        import requests
+
+        options = {"temperature": 0}
+        if self.num_ctx:
+            options["num_ctx"] = self.num_ctx
+        body = {
+            "model": self.model,
+            "stream": False,
+            "think": self.think,
+            "format": RESULT_SCHEMA,
+            "options": options,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        }
+        url = f"{self.base_url}/api/chat"
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        try:
+            r = requests.post(url, json=body, headers=headers, timeout=900)
+            if r.status_code == 400 and "think" in r.text.lower():
+                body.pop("think")  # model without thinking support
+                r = requests.post(url, json=body, headers=headers, timeout=900)
+        except requests.RequestException as e:
+            sys.exit(f"AI: cannot reach {self.base_url}: {e}")
+        if r.status_code >= 400:
+            sys.exit(f"AI: {r.status_code} from {url}: {r.text[:500]}")
+        try:
+            data = r.json()
+            if data.get("done_reason") == "length":
+                print("[WARN] Answer was cut off - raise --ai-num-ctx or lower --ai-batch-size. "
+                      "Missing answers are kept.", file=sys.stderr)
+            return data["message"]["content"] or ""
+        except (KeyError, ValueError):
+            print(f"[WARN] Unexpected answer from {url} - batch kept.", file=sys.stderr)
+            return None
+
     def _ask_openai(self, system, user):
         import requests
 
@@ -300,11 +347,26 @@ class Classifier:
             headers["Authorization"] = f"Bearer {self.api_key}"
         body = {
             "model": self.model,
-            "temperature": 0,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
+        if "api.openai.com" in self.base_url:
+            # OpenAI: guaranteed JSON shape; reasoning models reject a non-default temperature.
+            body["response_format"] = {"type": "json_schema",
+                                       "json_schema": {"name": "verdicts", "strict": True, "schema": RESULT_SCHEMA}}
+            if self.effort:
+                body["reasoning_effort"] = self.effort
+        else:
+            body["temperature"] = 0
         try:
-            r = requests.post(f"{self.base_url}/chat/completions", headers=headers, json=body, timeout=600)
+            for _ in range(4):
+                r = requests.post(f"{self.base_url}/chat/completions", headers=headers, json=body, timeout=600)
+                # Drop a parameter this model doesn't support and retry.
+                unsupported = next((k for k in ("temperature", "reasoning_effort", "response_format")
+                                    if r.status_code == 400 and k in body and k in r.text), None)
+                if not unsupported:
+                    break
+                print(f"[INFO] {self.model} does not accept '{unsupported}' - retrying without it.", file=sys.stderr)
+                body.pop(unsupported)
         except requests.RequestException as e:
             sys.exit(f"AI: cannot reach {self.base_url}: {e}")
         if r.status_code >= 400:
@@ -345,16 +407,22 @@ def add_ai_args(parser, with_no_ai=True):
     else:
         parser.set_defaults(no_ai=False)
     g.add_argument("--ai-provider", default=os.getenv("AI_PROVIDER", "anthropic"),
-                   choices=["anthropic", "openai", "none"],
+                   choices=["anthropic", "ollama", "openai", "none"],
                    help="anthropic = Claude API or Anthropic-compatible server; "
-                        "openai = OpenAI-compatible server (Ollama, LM Studio, vLLM...); "
+                        "ollama = Ollama native API (num_ctx, thinking control); "
+                        "openai = OpenAI-compatible server (LM Studio, vLLM...); "
                         "none = rules only. Env: AI_PROVIDER")
     g.add_argument("--ai-model", default=os.getenv("AI_MODEL", DEFAULT_MODEL),
                    help=f"Model name (default {DEFAULT_MODEL}). Env: AI_MODEL")
     g.add_argument("--ai-base-url", default=os.getenv("AI_BASE_URL", ""),
-                   help="Endpoint base URL; empty = Claude API. Env: AI_BASE_URL")
+                   help="Endpoint base URL; empty = Claude API (ollama: http://localhost:11434). Env: AI_BASE_URL")
+    g.add_argument("--ai-num-ctx", type=int, default=int(os.getenv("AI_NUM_CTX") or 0) or None,
+                   help="Ollama: context length per request, e.g. 16384. Env: AI_NUM_CTX")
+    g.add_argument("--ai-think", action="store_true",
+                   default=os.getenv("AI_THINK", "false").lower() == "true",
+                   help="Ollama: let thinking models (Qwen3...) think first - slower. Env: AI_THINK")
     g.add_argument("--ai-effort", default=os.getenv("AI_EFFORT", "low"),
-                   help="Claude API effort (low/medium/high; empty = model default). Env: AI_EFFORT")
+                   help="Claude API effort / OpenAI reasoning_effort (e.g. low; empty = model default). Env: AI_EFFORT")
     g.add_argument("--ai-batch-size", type=int, default=int(os.getenv("AI_BATCH_SIZE", "50")),
                    help="Emails per model request (default 50). Env: AI_BATCH_SIZE")
 
