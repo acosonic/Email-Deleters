@@ -143,9 +143,10 @@ function showProgress() {
   Logger.log('  moved to Trash ' + p.trashed + ', rescued by rules before trashing ' + p.rescued);
   Logger.log('  AI: ' + p.aiCalls + ' calls, tokens in ' + p.tokensIn + ', out ' + p.tokensOut +
              (p.reasoning ? ' (reasoning ' + p.reasoning + ')' : ''));
-  var left = countThreads_('(' + CONFIG.SEARCH_QUERY + ') -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL);
-  Logger.log(left ? '  ' + left + ' threads still to classify - run classifyThreads to continue.'
-                  : '  Nothing left to classify for: ' + CONFIG.SEARCH_QUERY);
+  var left = remainingEstimate_(p, CONFIG.LABEL_FIRST);
+  Logger.log(left === null ? '  Run classifyThreads to continue.'
+             : left ? '  About ' + left + ' threads still to classify - run classifyThreads to continue.'
+                    : '  Nothing left to classify for: ' + CONFIG.SEARCH_QUERY);
 }
 
 /** Clear the saved totals and position (Gmail itself is not changed; the next run starts from the top). */
@@ -154,15 +155,15 @@ function resetProgress() {
   Logger.log('Saved progress cleared. Labels in Gmail are unchanged.');
 }
 
-/** Count threads matching a query (500 per Gmail call). */
-function countThreads_(query) {
-  var t0 = Date.now(), n = 0, page;
-  do {
-    page = GmailApp.search(query, n, 500).length;
-    n += page;
-  } while (page === 500);
-  Logger.log('Counted ' + n + ' threads for "' + query + '" in ' + secs_(Date.now() - t0) + '.');
-  return n;
+/**
+ * Threads still to do, from Gmail's own unread counter (one instant call, no listing).
+ * Only known when SEARCH_QUERY is about unread mail; otherwise null and the log shows "?".
+ */
+function remainingEstimate_(saved, labelFirst) {
+  if (!/(is|label):unread/i.test(CONFIG.SEARCH_QUERY)) return null;
+  var unread = GmailApp.getInboxUnreadCount();
+  // Kept threads stay unread: direct mode skips them by position, label mode has labeled everything classified.
+  return Math.max(0, unread - (labelFirst ? saved.classified : (saved.offset || 0)));
 }
 
 function pct_(x, y) { return y ? (100 * x / y).toFixed(1) + '%' : '-'; }
@@ -262,13 +263,10 @@ function classifyThreads() {
   var saved = loadProgress_();
   saved.runs++;
   if (saved.offsetQuery !== CONFIG.SEARCH_QUERY) { saved.offset = 0; saved.offsetQuery = CONFIG.SEARCH_QUERY; }
-  if (!saved.total || saved.totalQuery !== CONFIG.SEARCH_QUERY) {
-    Logger.log('Counting threads to classify (only on the first run, takes a moment)...');
-    saved.total = saved.classified + countThreads_(query) - (labelFirst ? 0 : saved.offset);
-    saved.totalQuery = CONFIG.SEARCH_QUERY;
-  }
+  var remaining = remainingEstimate_(saved, labelFirst);
+  saved.total = remaining === null ? 0 : saved.classified + remaining;
   saveProgress_(saved);
-  Logger.log('Starting at ' + saved.classified + ' of ' + saved.total + ' (' + pct_(saved.classified, saved.total) +
+  Logger.log('Starting at ' + saved.classified + ' of ' + (saved.total || '?') + ' (' + pct_(saved.classified, saved.total) +
              ' done). This run: up to ' + (CONFIG.MAX_THREADS_PER_RUN || 'all') + ' threads.');
   while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
     var doneThisRun = totals.rule + totals.keep + totals.del;
@@ -289,8 +287,8 @@ function classifyThreads() {
 
     batchNo++;
     var base = saved.classified;
-    if (base + threads.length > saved.total) saved.total = base + threads.length;  // new mail arrived
-    var pos = function (i) { return '[' + (base + i + 1) + '/' + saved.total + '] '; };
+    if (saved.total && base + threads.length > saved.total) saved.total = base + threads.length;  // new mail arrived
+    var pos = function (i) { return '[' + (base + i + 1) + '/' + (saved.total || '?') + '] '; };
     var keep = [], del = [], pending = [];
     var before = { rule: totals.rule, keep: totals.keep, del: totals.del,
                    input: USAGE_.input, output: USAGE_.output, reasoning: USAGE_.reasoning, calls: USAGE_.calls };
@@ -355,11 +353,13 @@ function classifyThreads() {
 
     var done = totals.rule + totals.keep + totals.del, elapsed = Date.now() - start;
     var perThread = elapsed / 1000 / done;
-    Logger.log('=== ' + saved.classified + ' of ' + saved.total + ' (' + pct_(saved.classified, saved.total) + ') | this run ' +
+    if (saved.total && saved.classified > saved.total) saved.total = saved.classified;
+    Logger.log('=== ' + saved.classified + ' of ' + (saved.total || '?') + ' (' + pct_(saved.classified, saved.total) + ') | this run ' +
                done + (CONFIG.MAX_THREADS_PER_RUN ? ' of ' + CONFIG.MAX_THREADS_PER_RUN : '') +
                ' (keep ' + (totals.rule + totals.keep) + ', delete ' + totals.del + ') in ' + secs_(elapsed) + ', ' +
-               perThread.toFixed(2) + ' s/thread, ~' + Math.round((saved.total - saved.classified) * perThread / 60) +
-               ' min left for all | Gmail ' + secs_(USAGE_.gmailMs) + ', AI ' + secs_(USAGE_.aiMs) + ' | ' + usageText_());
+               perThread.toFixed(2) + ' s/thread' +
+               (saved.total ? ', ~' + Math.round((saved.total - saved.classified) * perThread / 60) + ' min left for all' : '') +
+               ' | Gmail ' + secs_(USAGE_.gmailMs) + ', AI ' + secs_(USAGE_.aiMs) + ' | ' + usageText_());
     Logger.log('    checkpoint saved (total ' + (labelFirst ? 'marked delete: ' + saved.markedDelete
                                                        : 'moved to Trash: ' + saved.trashed) + ')');
   }
@@ -379,8 +379,7 @@ function trashDeleteLabeled() {
   var saved = loadProgress_();
   saved.runs++;
   saveProgress_(saved);
-  var toDo = countThreads_(query);
-  Logger.log(toDo + ' threads labeled ' + CONFIG.DELETE_LABEL + ' to move to Trash. This run: up to ' +
+  Logger.log('Moving threads labeled ' + CONFIG.DELETE_LABEL + ' to Trash. This run: up to ' +
              (CONFIG.MAX_THREADS_PER_RUN || 'all') + '.');
 
   while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
@@ -415,7 +414,7 @@ function trashDeleteLabeled() {
     saved.trashed += toTrash.length;
     saved.rescued += rescued.length;
     saveProgress_(saved);
-    Logger.log('=== Moved to Trash ' + trashed + ' of ' + toDo + ' (' + pct_(trashed, toDo) + ')' +
+    Logger.log('=== Moved to Trash ' + trashed + ' this run' +
                (rescued.length ? ', ' + rescued.length + ' rescued by rules' : '') +
                ' | all runs: ' + saved.trashed + ' - checkpoint saved');
   }
