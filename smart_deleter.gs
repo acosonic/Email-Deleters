@@ -13,31 +13,35 @@
  * Both functions continue by themselves (time trigger) when Apps Script's ~6 minute limit is near.
  * stopAll() removes those triggers.
  *
- * Setup: Project Settings -> Script Properties (AI_* only matter with USE_AI = true):
- *   USE_AI            optional - 'true' or 'false'; overrides CONFIG.USE_AI
- *   AI_API_KEY        API key for the endpoint (Claude API key from console.anthropic.com, or your server's key)
+ * Setup: paste your OpenAI API key into CONFIG.API_KEY below - that is all (defaults: OpenAI, unread mail, AI on).
+ * Optional overrides in Project Settings -> Script Properties:
+ *   USE_AI            'true' or 'false'; overrides CONFIG.USE_AI
+ *   AI_API_KEY        API key; used when CONFIG.API_KEY is empty (keeps the key out of the code)
  *   PROTECTION_RULES  optional - JSON in the same format as protection_rules.json; replaces the list below
  *   AI_MODEL / AI_PROVIDER / AI_BASE_URL  optional - override CONFIG without editing code
  */
 
 var CONFIG = {
+  // Your OpenAI API key (https://platform.openai.com/api-keys), e.g. 'sk-...'.
+  // Or leave it empty and set the AI_API_KEY script property instead.
+  API_KEY: '',
+
   // Which threads to review. Test it in the Gmail search box first.
-  SEARCH_QUERY: 'category:updates OR category:promotions OR category:social',
+  SEARCH_QUERY: 'is:unread',
 
   // false = rules only: keep what PROTECTION_RULES protects, mark everything else for deletion.
   // true  = ask the AI model about everything the rules don't protect.
   USE_AI: true,
 
-  // 'anthropic' = Claude API or an Anthropic-compatible server.
-  // 'openai'    = any OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp...).
+  // 'openai'    = OpenAI API (default) or any OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp...).
+  // 'anthropic' = Claude API (BASE_URL '' and e.g. MODEL 'claude-haiku-5-5') or an Anthropic-compatible server.
   // 'none'      = same as USE_AI: false.
-  PROVIDER: 'anthropic',
-  MODEL: 'claude-opus-5-5',
-  // OpenAI itself: PROVIDER 'openai', BASE_URL 'https://api.openai.com/v1', AI_API_KEY = your OpenAI key.
-  // Empty = https://api.anthropic.com. Apps Script runs on Google's servers, so a model on your own
-  // machine must be reachable from the internet, e.g. through a tunnel:
-  //   anthropic: 'https://your-tunnel.example.com'      openai: 'https://your-tunnel.example.com/v1'
-  BASE_URL: '',
+  PROVIDER: 'openai',
+  MODEL: 'gpt-5-nano',
+  // OpenAI: 'https://api.openai.com/v1'. Claude API: ''. Apps Script runs on Google's servers, so a model
+  // on your own machine must be reachable from the internet, e.g. through a tunnel:
+  //   openai: 'https://your-tunnel.example.com/v1'      anthropic: 'https://your-tunnel.example.com'
+  BASE_URL: 'https://api.openai.com/v1',
   EFFORT: 'low',             // Claude effort / OpenAI reasoning_effort; '' = model default
   AI_BATCH_SIZE: 50,         // threads per model request
   PREVIEW_SIZE: 50,          // threads shown by previewThreads()
@@ -269,8 +273,8 @@ function getSettings_() {
            (props.getProperty('AI_PROVIDER') || CONFIG.PROVIDER).toLowerCase() !== 'none',
     provider: (props.getProperty('AI_PROVIDER') || CONFIG.PROVIDER).toLowerCase(),
     model: props.getProperty('AI_MODEL') || CONFIG.MODEL,
-    baseUrl: (props.getProperty('AI_BASE_URL') || CONFIG.BASE_URL || '').replace(/\/+$/, ''),
-    apiKey: props.getProperty('AI_API_KEY') || '',
+    baseUrl: (props.getProperty('AI_BASE_URL') !== null ? props.getProperty('AI_BASE_URL') : CONFIG.BASE_URL || '').replace(/\/+$/, ''),
+    apiKey: CONFIG.API_KEY || props.getProperty('AI_API_KEY') || '',
     effort: props.getProperty('AI_EFFORT') !== null ? props.getProperty('AI_EFFORT') : CONFIG.EFFORT
   };
 }
@@ -347,7 +351,7 @@ function askModel_(settings, rules, infos) {
 
 function callAnthropic_(settings, system, user) {
   var official = !settings.baseUrl;
-  if (official && !settings.apiKey) throw new Error('Set the AI_API_KEY script property (Project Settings -> Script Properties).');
+  if (official && !settings.apiKey) throw new Error('Put your API key into CONFIG.API_KEY (or the AI_API_KEY script property).');
 
   var body = { model: settings.model, max_tokens: 16000, system: system, messages: [{ role: 'user', content: user }] };
   var headers = { 'anthropic-version': '2026-10-21' };
@@ -374,6 +378,9 @@ function callAnthropic_(settings, system, user) {
 
 function callOpenAI_(settings, system, user) {
   if (!settings.baseUrl) throw new Error('BASE_URL is required for the openai provider.');
+  if (settings.baseUrl.indexOf('api.openai.com') !== -1 && !settings.apiKey) {
+    throw new Error('Put your OpenAI API key into CONFIG.API_KEY at the top of the script.');
+  }
   var headers = {};
   if (settings.apiKey) headers.Authorization = 'Bearer ' + settings.apiKey;
   var body = {

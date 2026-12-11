@@ -268,10 +268,10 @@ Plain bulk delete removes everything a query or folder matches, including the bi
 | Setting | CLI option | Environment variable | Gmail (`CONFIG` or Script Property) | Default |
 |---------|------------|----------------------|-------------------------------------|---------|
 | AI on/off | `--no-ai` (classify), `--protect` vs `--ai` (delete) | `AI_PROVIDER=none` = off | `USE_AI`, or `AI_PROVIDER` = `none` | on |
-| Provider | `--ai-provider` | `AI_PROVIDER` | `PROVIDER` / `AI_PROVIDER` | `anthropic` |
-| Model | `--ai-model` | `AI_MODEL` | `MODEL` / `AI_MODEL` | `claude-opus-5-5` |
-| Endpoint | `--ai-base-url` | `AI_BASE_URL` | `BASE_URL` / `AI_BASE_URL` | Claude API |
-| API key | — | `AI_API_KEY` (or `ANTHROPIC_API_KEY`) | Script Property `AI_API_KEY` | — |
+| Provider | `--ai-provider` | `AI_PROVIDER` | `PROVIDER` / `AI_PROVIDER` | Exchange: `anthropic`; Gmail: `openai` |
+| Model | `--ai-model` | `AI_MODEL` | `MODEL` / `AI_MODEL` | Exchange: `claude-opus-5-5`; Gmail: `gpt-5-nano` |
+| Endpoint | `--ai-base-url` | `AI_BASE_URL` | `BASE_URL` / `AI_BASE_URL` | Exchange: Claude API; Gmail: `https://api.openai.com/v1` |
+| API key | — | `AI_API_KEY` (or `ANTHROPIC_API_KEY`) | `API_KEY` / Script Property `AI_API_KEY` | — |
 | Effort (Claude effort / OpenAI `reasoning_effort`) | `--ai-effort` | `AI_EFFORT` | `EFFORT` / `AI_EFFORT` | `low` |
 | Context length (Ollama only) | `--ai-num-ctx` | `AI_NUM_CTX` | — | server default |
 | Thinking (Ollama only) | `--ai-think` | `AI_THINK=true` | — | off |
@@ -286,9 +286,11 @@ Plain bulk delete removes everything a query or folder matches, including the bi
 
 ### Gmail — `smart_deleter.gs`
 
+Defaults: unread mail (`SEARCH_QUERY: 'is:unread'`), AI on, OpenAI API with `gpt-5-nano`. To start, the only thing to fill in is your OpenAI key.
+
 1. Create a new project at https://script.google.com/ and paste in `smart_deleter.gs`.
-2. In `CONFIG`, set `SEARCH_QUERY` and choose the mode: `USE_AI: false` (rules only) or `USE_AI: true`. Edit `PROTECTION_RULES` if needed.
-3. **With AI only — Project Settings → Script Properties:** add `AI_API_KEY`. Optionally add `AI_MODEL`, `AI_PROVIDER`, `AI_BASE_URL`. In either mode you can also set `USE_AI` (`true`/`false`) and `PROTECTION_RULES` (same JSON as `protection_rules.json`) there to change settings without editing code.
+2. Put your OpenAI API key into `CONFIG.API_KEY` at the top. Optionally change `SEARCH_QUERY`, `MODEL`, or the mode: `USE_AI: false` (rules only, no key needed). Edit `PROTECTION_RULES` if needed. For the Claude API set `PROVIDER: 'anthropic'`, `BASE_URL: ''` and e.g. `MODEL: 'claude-haiku-5-5'`.
+3. **Optional — Project Settings → Script Properties:** `AI_API_KEY` instead of `CONFIG.API_KEY` (keeps the key out of the code), and `AI_MODEL`, `AI_PROVIDER`, `AI_BASE_URL`, `AI_EFFORT`. In either mode you can also set `USE_AI` (`true`/`false`) and `PROTECTION_RULES` (same JSON as `protection_rules.json`) there to change settings without editing code.
 4. With AI, run `testModel` to check the endpoint. Run `previewThreads` to see which of the first 50 (`PREVIEW_SIZE`) matching threads would be kept and which deleted — it changes nothing. Then run `classifyThreads`. It labels threads `cleanup-keep` / `cleanup-delete` and **deletes nothing**.
 5. Review `label:cleanup-delete` in Gmail. Remove that label (or add `cleanup-keep`) to anything you want to keep.
 6. Run `trashDeleteLabeled`. It checks the protection rules again and moves the rest to Trash.
