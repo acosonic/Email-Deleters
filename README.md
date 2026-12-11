@@ -289,7 +289,7 @@ Plain bulk delete removes everything a query or folder matches, including the bi
 1. Create a new project at https://script.google.com/ and paste in `smart_deleter.gs`.
 2. In `CONFIG`, set `SEARCH_QUERY` and choose the mode: `USE_AI: false` (rules only) or `USE_AI: true`. Edit `PROTECTION_RULES` if needed.
 3. **With AI only — Project Settings → Script Properties:** add `AI_API_KEY`. Optionally add `AI_MODEL`, `AI_PROVIDER`, `AI_BASE_URL`. In either mode you can also set `USE_AI` (`true`/`false`) and `PROTECTION_RULES` (same JSON as `protection_rules.json`) there to change settings without editing code.
-4. With AI, run `testModel` to check the endpoint. Then run `classifyThreads`. It labels threads `cleanup-keep` / `cleanup-delete` and **deletes nothing**.
+4. With AI, run `testModel` to check the endpoint. Run `previewThreads` to see which of the first 50 (`PREVIEW_SIZE`) matching threads would be kept and which deleted — it changes nothing. Then run `classifyThreads`. It labels threads `cleanup-keep` / `cleanup-delete` and **deletes nothing**.
 5. Review `label:cleanup-delete` in Gmail. Remove that label (or add `cleanup-keep`) to anything you want to keep.
 6. Run `trashDeleteLabeled`. It checks the protection rules again and moves the rest to Trash.
 

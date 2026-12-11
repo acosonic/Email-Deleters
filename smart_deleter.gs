@@ -1,6 +1,7 @@
 /**
  * Gmail cleanup with protection rules, with or without AI (Google Apps Script).
  *
+ * Step 0 - previewThreads(): shows which of the first PREVIEW_SIZE threads would be kept or deleted. Changes nothing.
  * Step 1 - classifyThreads(): labels matching threads "cleanup-keep" or "cleanup-delete". Deletes nothing.
  *          Protection rules (PROTECTION_RULES below) are checked first; whatever they match is kept.
  *          USE_AI = false: everything else is marked cleanup-delete. No API key needed, nothing leaves Gmail.
@@ -39,6 +40,7 @@ var CONFIG = {
   BASE_URL: '',
   EFFORT: 'low',             // Claude effort / OpenAI reasoning_effort; '' = model default
   AI_BATCH_SIZE: 50,         // threads per model request
+  PREVIEW_SIZE: 50,          // threads shown by previewThreads()
 
   KEEP_LABEL: 'cleanup-keep',
   DELETE_LABEL: 'cleanup-delete',
@@ -102,6 +104,44 @@ var RESULT_SCHEMA = {
 var FALLBACK_MODELS = ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'];
 
 // ------------------------------------------------------------------ entry points
+
+/** Step 0: log what would be kept and what deleted for the first PREVIEW_SIZE threads. Changes nothing. */
+function previewThreads() {
+  var settings = getSettings_();
+  var rules = loadRules_();
+  var threads = GmailApp.search(CONFIG.SEARCH_QUERY, 0, CONFIG.PREVIEW_SIZE);
+  var rows = [], pending = [];
+
+  threads.forEach(function (thread) {
+    var info = threadInfo_(thread);
+    var reason = protectedReason_(thread, info, rules);
+    var row = { info: info, verdict: 'KEEP', why: '' };
+    rows.push(row);
+    if (reason) row.why = 'rule: ' + reason;
+    else if (!settings.useAi) { row.verdict = 'DELETE'; row.why = 'no protection rule matched'; }
+    else pending.push(row);
+  });
+
+  for (var i = 0; i < pending.length; i += CONFIG.AI_BATCH_SIZE) {
+    var chunk = pending.slice(i, i + CONFIG.AI_BATCH_SIZE);
+    var verdicts = askModel_(settings, rules, chunk.map(function (r) { return r.info; }));
+    chunk.forEach(function (r, j) {
+      var v = verdicts[String(j + 1)] || { verdict: 'KEEP', category: 'unknown', reason: 'no answer from model - kept to be safe' };
+      r.verdict = v.verdict;
+      r.why = 'AI: ' + v.category + ' - ' + v.reason;
+    });
+  }
+
+  ['KEEP', 'DELETE'].forEach(function (verdict) {
+    var list = rows.filter(function (r) { return r.verdict === verdict; });
+    Logger.log('==================== ' + (verdict === 'KEEP' ? 'WOULD KEEP' : 'WOULD DELETE') + ' (' + list.length + ') ====================');
+    list.forEach(function (r) {
+      Logger.log(r.info.date + ' | ' + r.info.from.slice(0, 40) + ' | ' + r.info.subject.slice(0, 70) + '  <- ' + r.why);
+    });
+  });
+  Logger.log('Preview of ' + rows.length + ' threads (' + (settings.useAi ? 'rules + AI: ' + settings.model : 'rules only') +
+             '). Nothing was changed.');
+}
 
 /** Step 1: label threads cleanup-keep / cleanup-delete. Deletes nothing. */
 function classifyThreads() {
