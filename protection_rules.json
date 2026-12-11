@@ -1,5 +1,5 @@
 {
-  "_help": "Edit freely. Matching is case-insensitive, ignores diacritics (č/ć/š/ž/đ) and reads Serbian Cyrillic as Latin, so 'racun' also matches 'Račun' and 'Рачун'. An email that matches ANY entry is always kept and never sent to the AI model. 'senders' is matched against the sender name and address, 'subject_keywords' against the subject, 'body_keywords' against the first few hundred characters of the text. 'ai_instructions' is extra guidance passed to the AI model.",
+  "_help": "Edit freely. Matching is case-insensitive, ignores diacritics (č/ć/š/ž/đ) and reads Serbian Cyrillic as Latin, so 'racun' also matches 'Račun' and 'Рачун'. An email that matches ANY entry is always kept and never sent to the AI model. 'senders' is matched against the sender name and address, 'subject_keywords' against the subject, 'body_keywords' against the first few hundred characters of the text. 'delete_senders' and 'delete_subject_keywords' are always deleted without asking the AI (protection still wins). 'ai_instructions' is extra guidance passed to the AI model.",
 
   "senders": [
     "mts",
@@ -34,6 +34,12 @@
   ],
 
   "body_keywords": [],
+
+  "delete_senders": [
+    "notifications@github.com"
+  ],
+
+  "delete_subject_keywords": [],
 
   "ai_instructions": ""
 }

@@ -254,12 +254,15 @@ Plain bulk delete removes everything a query or folder matches, including the bi
   "senders": ["mts", "eracun", "bancaintesa", "raiffeisen", "paypal", "anydesk billing"],
   "subject_keywords": ["racun", "faktura", "izvod", "uplatnica", "ugovor", "invoice", "receipt"],
   "body_keywords": [],
+  "delete_senders": ["notifications@github.com"],
+  "delete_subject_keywords": [],
   "ai_instructions": "Keep everything from my clients at example.com."
 }
 ```
 
 - Matching is a case-insensitive substring match that ignores diacritics and reads Serbian Cyrillic as Latin, so `racun` matches *Račun*, *eRačun* and *Рачун*.
 - `senders` is matched against the sender name and address, `subject_keywords` against the subject, `body_keywords` against the text preview.
+- `delete_senders` / `delete_subject_keywords` are the opposite: always marked DELETE without asking the AI (saves tokens). The protection lists still win over them.
 - `ai_instructions` is extra guidance added to the model's prompt.
 - Use another file with `--rules my_rules.json`.
 
@@ -291,6 +294,8 @@ Defaults: unread mail (`SEARCH_QUERY: 'is:unread'`), AI on, OpenAI API with `gpt
 1. Create a new project at https://script.google.com/ and paste in `smart_deleter.gs`.
 2. Put your OpenAI API key into `CONFIG.API_KEY` at the top. Optionally change `SEARCH_QUERY`, `MODEL`, or the mode: `USE_AI: false` (rules only, no key needed). Edit `PROTECTION_RULES` if needed. For the Claude API set `PROVIDER: 'anthropic'`, `BASE_URL: ''` and e.g. `MODEL: 'claude-haiku-5-5'`.
 3. **Optional — Project Settings → Script Properties:** `AI_API_KEY` instead of `CONFIG.API_KEY` (keeps the key out of the code), and `AI_MODEL`, `AI_PROVIDER`, `AI_BASE_URL`, `AI_EFFORT`. In either mode you can also set `USE_AI` (`true`/`false`) and `PROTECTION_RULES` (same JSON as `protection_rules.json`) there to change settings without editing code.
+**Direct mode (default, `LABEL_FIRST: false`):** `classifyThreads` moves the threads it decides to delete straight to Trash (recoverable for 30 days) and leaves the kept ones alone — no labels, no separate delete step. Run `previewThreads` first to see what it would do. Steps 4–6 below describe the label mode (`LABEL_FIRST: true`), where nothing is deleted until you have reviewed the labels.
+
 4. With AI, run `testModel` to check the endpoint. Run `previewThreads` to see which of the first 50 (`PREVIEW_SIZE`) matching threads would be kept and which deleted — it changes nothing. Then run `classifyThreads`. It labels threads `cleanup-keep` / `cleanup-delete` and **deletes nothing**.
 5. Review `label:cleanup-delete` in Gmail. Remove that label (or add `cleanup-keep`) to anything you want to keep.
 6. Run `trashDeleteLabeled`. It checks the protection rules again and moves the rest to Trash.

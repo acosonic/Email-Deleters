@@ -102,13 +102,16 @@ def load_rules(path=None):
     path = path or DEFAULT_RULES_FILE
     if not os.path.exists(path):
         print(f"[WARN] Rules file not found: {path} - no protection rules applied", file=sys.stderr)
-        return {"senders": [], "subject_keywords": [], "body_keywords": [], "ai_instructions": ""}
+        return {"senders": [], "subject_keywords": [], "body_keywords": [],
+                "delete_senders": [], "delete_subject_keywords": [], "ai_instructions": ""}
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     return {
         "senders": [normalize(x) for x in data.get("senders", []) if x],
         "subject_keywords": [normalize(x) for x in data.get("subject_keywords", []) if x],
         "body_keywords": [normalize(x) for x in data.get("body_keywords", []) if x],
+        "delete_senders": [normalize(x) for x in data.get("delete_senders", []) if x],
+        "delete_subject_keywords": [normalize(x) for x in data.get("delete_subject_keywords", []) if x],
         "ai_instructions": (data.get("ai_instructions") or "").strip(),
     }
 
@@ -125,6 +128,17 @@ def match_rules(rules, email):
         for needle in rules[key]:
             if needle and needle in text:
                 return f"protected {label}: '{needle}'"
+    return None
+
+
+def match_delete_rules(rules, email):
+    """Return a reason string if an always-delete rule matches, else None."""
+    for label, key, value in (("sender", "delete_senders", email.get("sender")),
+                              ("subject", "delete_subject_keywords", email.get("subject"))):
+        text = normalize(value)
+        for needle in rules.get(key, []):
+            if needle and needle in text:
+                return f"always delete {label}: '{needle}'"
     return None
 
 
@@ -181,6 +195,9 @@ class Classifier:
             reason = match_rules(self.rules, e)
             if reason:
                 out[e["id"]] = {"verdict": "KEEP", "category": "protected", "reason": reason, "source": "rule"}
+            elif match_delete_rules(self.rules, e):
+                out[e["id"]] = {"verdict": "DELETE", "category": "always delete",
+                                "reason": match_delete_rules(self.rules, e), "source": "rule"}
             else:
                 pending.append(e)
 

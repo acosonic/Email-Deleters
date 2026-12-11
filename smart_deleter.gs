@@ -1,6 +1,10 @@
 /**
  * Gmail cleanup with protection rules, with or without AI (Google Apps Script).
  *
+ * Default (LABEL_FIRST = false): classifyThreads() moves threads it decides to delete straight to Trash
+ * (recoverable for 30 days) and leaves the rest alone - no labels. previewThreads() shows what it would do first.
+ * With LABEL_FIRST = true it works in three steps instead:
+ *
  * Step 0 - previewThreads(): shows which of the first PREVIEW_SIZE threads would be kept or deleted. Changes nothing.
  * Step 1 - classifyThreads(): labels matching threads "cleanup-keep" or "cleanup-delete". Deletes nothing.
  *          Protection rules (PROTECTION_RULES below) are checked first; whatever they match is kept.
@@ -54,6 +58,8 @@ var CONFIG = {
   PROTECT_IMPORTANT: false,  // never delete threads Gmail marks Important
   PROTECT_USER_LABELS: true, // never delete threads that carry any of your own labels
   MAX_RUNTIME_MS: 4.5 * 60 * 1000,
+  LABEL_FIRST: false,        // false = move DELETE threads straight to Trash, no labels.
+                             // true  = only label cleanup-keep / cleanup-delete; trashDeleteLabeled() deletes later.
   AUTO_CONTINUE: false,      // false = stop at the time limit; run the function again yourself to continue.
                              // true = continue by itself every minute until done (stopAll to cancel).
   MAX_THREADS_PER_RUN: 200   // stop after this many threads per run (0 = no limit)
@@ -67,6 +73,9 @@ var PROTECTION_RULES = {
   subject_keywords: ['racun', 'faktura', 'izvod', 'uplatnica', 'uplata', 'ugovor', 'porez',
                      'invoice', 'receipt', 'statement', 'contract'],
   body_keywords: [],
+  // Always deleted without asking the AI (protection above still wins). Matched against sender name and address.
+  delete_senders: ['notifications@github.com'],
+  delete_subject_keywords: [],
   ai_instructions: ''
 };
 
@@ -129,21 +138,34 @@ function saveProgress_(p) {
 function showProgress() {
   var p = loadProgress_();
   Logger.log('Saved progress since ' + p.started + ' (last checkpoint ' + (p.lastCheckpoint || 'none') + ', ' + p.runs + ' runs):');
-  Logger.log('  classified ' + p.classified + ' threads: kept by rules ' + p.keptByRule + ', kept by AI ' + p.keptByAi +
+  Logger.log('  classified ' + p.classified + ' of ' + (p.total || '?') + ' (' + pct_(p.classified, p.total) + '): kept by rules ' + p.keptByRule + ', kept by AI ' + p.keptByAi +
              ', marked ' + CONFIG.DELETE_LABEL + ' ' + p.markedDelete);
   Logger.log('  moved to Trash ' + p.trashed + ', rescued by rules before trashing ' + p.rescued);
   Logger.log('  AI: ' + p.aiCalls + ' calls, tokens in ' + p.tokensIn + ', out ' + p.tokensOut +
              (p.reasoning ? ' (reasoning ' + p.reasoning + ')' : ''));
-  var waiting = GmailApp.search('(' + CONFIG.SEARCH_QUERY + ') -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL, 0, 1);
-  Logger.log(waiting.length ? '  There are still unclassified threads - run classifyThreads to continue.'
-                            : '  Nothing left to classify for: ' + CONFIG.SEARCH_QUERY);
+  var left = countThreads_('(' + CONFIG.SEARCH_QUERY + ') -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL);
+  Logger.log(left ? '  ' + left + ' threads still to classify - run classifyThreads to continue.'
+                  : '  Nothing left to classify for: ' + CONFIG.SEARCH_QUERY);
 }
 
-/** Clear the saved totals (labels in Gmail stay as they are). */
+/** Clear the saved totals and position (Gmail itself is not changed; the next run starts from the top). */
 function resetProgress() {
   PropertiesService.getScriptProperties().deleteProperty(PROGRESS_KEY_);
   Logger.log('Saved progress cleared. Labels in Gmail are unchanged.');
 }
+
+/** Count threads matching a query (500 per Gmail call). */
+function countThreads_(query) {
+  var t0 = Date.now(), n = 0, page;
+  do {
+    page = GmailApp.search(query, n, 500).length;
+    n += page;
+  } while (page === 500);
+  Logger.log('Counted ' + n + ' threads for "' + query + '" in ' + secs_(Date.now() - t0) + '.');
+  return n;
+}
+
+function pct_(x, y) { return y ? (100 * x / y).toFixed(1) + '%' : '-'; }
 
 /** Stop now, or schedule the next run, depending on AUTO_CONTINUE. */
 function continueOrStop_(fn, why) {
@@ -186,7 +208,9 @@ function previewThreads() {
     var reason = protectedReason_(thread, info, rules);
     var row = { info: info, verdict: 'KEEP', why: '' };
     rows.push(row);
+    var delReason = reason ? null : deleteReason_(info, rules);
     if (reason) row.why = 'rule: ' + reason;
+    else if (delReason) { row.verdict = 'DELETE'; row.why = 'rule: ' + delReason; }
     else if (!settings.useAi) { row.verdict = 'DELETE'; row.why = 'no protection rule matched'; }
     else pending.push(row);
   });
@@ -221,11 +245,15 @@ function classifyThreads() {
   var start = Date.now();
   var settings = getSettings_();
   var rules = loadRules_();
-  var keepLabel = getOrCreateLabel_(CONFIG.KEEP_LABEL);
-  var deleteLabel = getOrCreateLabel_(CONFIG.DELETE_LABEL);
-  var query = '(' + CONFIG.SEARCH_QUERY + ') -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL;
+  var labelFirst = CONFIG.LABEL_FIRST;
+  var keepLabel = labelFirst ? getOrCreateLabel_(CONFIG.KEEP_LABEL) : null;
+  var deleteLabel = labelFirst ? getOrCreateLabel_(CONFIG.DELETE_LABEL) : null;
+  // Label mode skips labeled threads; direct mode skips the kept threads by position (they stay at the top of the results).
+  var query = labelFirst ? '(' + CONFIG.SEARCH_QUERY + ') -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL
+                         : CONFIG.SEARCH_QUERY;
   var totals = { rule: 0, keep: 0, del: 0 };
 
+  Logger.log(labelFirst ? 'Label mode: only labels, nothing is deleted now.' : 'Direct mode: DELETE -> Trash, no labels.');
   Logger.log(settings.useAi
     ? 'Mode: rules + AI (' + settings.provider + ' / ' + settings.model + ' @ ' + (settings.baseUrl || 'https://api.anthropic.com') + ')'
     : 'Mode: rules only (no AI)');
@@ -233,8 +261,15 @@ function classifyThreads() {
   var batchNo = 0;
   var saved = loadProgress_();
   saved.runs++;
+  if (saved.offsetQuery !== CONFIG.SEARCH_QUERY) { saved.offset = 0; saved.offsetQuery = CONFIG.SEARCH_QUERY; }
+  if (!saved.total || saved.totalQuery !== CONFIG.SEARCH_QUERY) {
+    Logger.log('Counting threads to classify (only on the first run, takes a moment)...');
+    saved.total = saved.classified + countThreads_(query) - (labelFirst ? 0 : saved.offset);
+    saved.totalQuery = CONFIG.SEARCH_QUERY;
+  }
   saveProgress_(saved);
-  Logger.log('Resuming: ' + saved.classified + ' threads classified in earlier runs.');
+  Logger.log('Starting at ' + saved.classified + ' of ' + saved.total + ' (' + pct_(saved.classified, saved.total) +
+             ' done). This run: up to ' + (CONFIG.MAX_THREADS_PER_RUN || 'all') + ' threads.');
   while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
     var doneThisRun = totals.rule + totals.keep + totals.del;
     if (CONFIG.MAX_THREADS_PER_RUN && doneThisRun >= CONFIG.MAX_THREADS_PER_RUN) {
@@ -243,27 +278,35 @@ function classifyThreads() {
       return;
     }
     var tRead = Date.now();
-    var threads = GmailApp.search(query, 0, CONFIG.AI_BATCH_SIZE);
+    var threads = GmailApp.search(query, labelFirst ? 0 : (saved.offset || 0), CONFIG.AI_BATCH_SIZE);
     if (threads.length === 0) {
-      Logger.log('Done - nothing left to classify.');
+      Logger.log('Done - all ' + saved.classified + ' threads classified (' + saved.markedDelete +
+                 (labelFirst ? ' marked ' + CONFIG.DELETE_LABEL : ' moved to Trash') + ').');
       removeTriggers_('classifyThreads');
       logTotals_(totals);
       return;
     }
 
     batchNo++;
+    var base = saved.classified;
+    if (base + threads.length > saved.total) saved.total = base + threads.length;  // new mail arrived
+    var pos = function (i) { return '[' + (base + i + 1) + '/' + saved.total + '] '; };
     var keep = [], del = [], pending = [];
     var before = { rule: totals.rule, keep: totals.keep, del: totals.del,
                    input: USAGE_.input, output: USAGE_.output, reasoning: USAGE_.reasoning, calls: USAGE_.calls };
-    threads.forEach(function (thread) {
+    threads.forEach(function (thread, i) {
       var info = threadInfo_(thread);
       var reason = protectedReason_(thread, info, rules);
       if (reason) {
         keep.push(thread);
         totals.rule++;
-        Logger.log('KEEP   (rule) ' + info.subject + '  - ' + reason);
+        Logger.log(pos(i) + 'KEEP   (rule) ' + info.subject + '  - ' + reason);
+      } else if (deleteReason_(info, rules)) {
+        del.push(thread);
+        totals.del++;
+        Logger.log(pos(i) + 'DELETE (rule) ' + info.subject + '  - ' + deleteReason_(info, rules));
       } else {
-        pending.push({ thread: thread, info: info });
+        pending.push({ thread: thread, info: info, i: i });
       }
     });
     USAGE_.gmailMs += Date.now() - tRead;
@@ -274,22 +317,32 @@ function classifyThreads() {
       pending.forEach(function (p) {
         del.push(p.thread);
         totals.del++;
-        Logger.log('DELETE (no rule) ' + p.info.subject);
+        Logger.log(pos(p.i) + 'DELETE (no rule) ' + p.info.subject);
       });
     } else if (pending.length) {
       var verdicts = askModel_(settings, rules, pending.map(function (p) { return p.info; }));
       pending.forEach(function (p, i) {
         var v = verdicts[String(i + 1)] || { verdict: 'KEEP', category: 'unknown', reason: 'no answer from model - kept to be safe' };
         if (v.verdict === 'DELETE') { del.push(p.thread); totals.del++; } else { keep.push(p.thread); totals.keep++; }
-        Logger.log(v.verdict + ' (ai)   ' + p.info.subject + '  - ' + v.category + ': ' + v.reason);
+        Logger.log(pos(p.i) + (v.verdict === 'KEEP' ? 'KEEP  ' : 'DELETE') + ' (ai)   ' + p.info.subject + '  - ' +
+                   v.category + ': ' + v.reason);
       });
     }
 
-    addLabel_(keepLabel, keep);
-    addLabel_(deleteLabel, del);
+    if (labelFirst) {
+      addLabel_(keepLabel, keep);
+      addLabel_(deleteLabel, del);
+    } else {
+      for (var t = 0; t < del.length; t += 100) GmailApp.moveThreadsToTrash(del.slice(t, t + 100));
+      if (del.length) Logger.log('    moved ' + del.length + ' threads to Trash');
+    }
 
-    // Checkpoint: labels are in Gmail; save the totals too.
+    // Checkpoint: Gmail is already updated; save the totals (and, in direct mode, how many kept threads to skip).
     saved = loadProgress_();
+    if (!labelFirst) {
+      saved.offset = (saved.offset || 0) + keep.length;
+      saved.trashed += del.length;
+    }
     saved.keptByRule += totals.rule - before.rule;
     saved.keptByAi += totals.keep - before.keep;
     saved.markedDelete += totals.del - before.del;
@@ -301,10 +354,14 @@ function classifyThreads() {
     saveProgress_(saved);
 
     var done = totals.rule + totals.keep + totals.del, elapsed = Date.now() - start;
-    Logger.log('=== Progress: ' + done + ' threads this run (keep ' + (totals.rule + totals.keep) + ', delete ' + totals.del +
-               ') in ' + secs_(elapsed) + ', ' + (elapsed / 1000 / done).toFixed(2) + ' s/thread. Gmail ' +
-               secs_(USAGE_.gmailMs) + ', AI ' + secs_(USAGE_.aiMs) + '. ' + usageText_());
-    Logger.log('    checkpoint saved: ' + saved.classified + ' classified in total (' + saved.markedDelete + ' marked delete)');
+    var perThread = elapsed / 1000 / done;
+    Logger.log('=== ' + saved.classified + ' of ' + saved.total + ' (' + pct_(saved.classified, saved.total) + ') | this run ' +
+               done + (CONFIG.MAX_THREADS_PER_RUN ? ' of ' + CONFIG.MAX_THREADS_PER_RUN : '') +
+               ' (keep ' + (totals.rule + totals.keep) + ', delete ' + totals.del + ') in ' + secs_(elapsed) + ', ' +
+               perThread.toFixed(2) + ' s/thread, ~' + Math.round((saved.total - saved.classified) * perThread / 60) +
+               ' min left for all | Gmail ' + secs_(USAGE_.gmailMs) + ', AI ' + secs_(USAGE_.aiMs) + ' | ' + usageText_());
+    Logger.log('    checkpoint saved (total ' + (labelFirst ? 'marked delete: ' + saved.markedDelete
+                                                       : 'moved to Trash: ' + saved.trashed) + ')');
   }
 
   logTotals_(totals);
@@ -322,6 +379,9 @@ function trashDeleteLabeled() {
   var saved = loadProgress_();
   saved.runs++;
   saveProgress_(saved);
+  var toDo = countThreads_(query);
+  Logger.log(toDo + ' threads labeled ' + CONFIG.DELETE_LABEL + ' to move to Trash. This run: up to ' +
+             (CONFIG.MAX_THREADS_PER_RUN || 'all') + '.');
 
   while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
     if (CONFIG.MAX_THREADS_PER_RUN && trashed >= CONFIG.MAX_THREADS_PER_RUN) {
@@ -355,7 +415,9 @@ function trashDeleteLabeled() {
     saved.trashed += toTrash.length;
     saved.rescued += rescued.length;
     saveProgress_(saved);
-    Logger.log('Moved to Trash this run: ' + trashed + ' (total ' + saved.trashed + ') - checkpoint saved');
+    Logger.log('=== Moved to Trash ' + trashed + ' of ' + toDo + ' (' + pct_(trashed, toDo) + ')' +
+               (rescued.length ? ', ' + rescued.length + ' rescued by rules' : '') +
+               ' | all runs: ' + saved.trashed + ' - checkpoint saved');
   }
 
   continueOrStop_('trashDeleteLabeled', 'Time limit near; moved ' + trashed + ' this run');
@@ -401,6 +463,8 @@ function loadRules_() {
     senders: norm(r.senders),
     subject_keywords: norm(r.subject_keywords),
     body_keywords: norm(r.body_keywords),
+    delete_senders: norm(r.delete_senders),
+    delete_subject_keywords: norm(r.delete_subject_keywords),
     ai_instructions: (r.ai_instructions || '').trim()
   };
 }
@@ -445,6 +509,18 @@ function protectedReason_(thread, info, rules) {
     var text = normalize_(checks[c][2]);
     for (var i = 0; i < checks[c][1].length; i++) {
       if (text.indexOf(checks[c][1][i]) !== -1) return 'protected ' + checks[c][0] + ": '" + checks[c][1][i] + "'";
+    }
+  }
+  return null;
+}
+
+/** Reason string if an always-delete rule matches, else null. */
+function deleteReason_(info, rules) {
+  var checks = [['sender', rules.delete_senders, info.from], ['subject', rules.delete_subject_keywords, info.subject]];
+  for (var c = 0; c < checks.length; c++) {
+    var text = normalize_(checks[c][2]);
+    for (var i = 0; i < checks[c][1].length; i++) {
+      if (text.indexOf(checks[c][1][i]) !== -1) return 'always delete ' + checks[c][0] + ": '" + checks[c][1][i] + "'";
     }
   }
   return null;
