@@ -269,7 +269,7 @@ Plain bulk delete removes everything a query or folder matches, including the bi
 |---------|------------|----------------------|-------------------------------------|---------|
 | AI on/off | `--no-ai` (classify), `--protect` vs `--ai` (delete) | `AI_PROVIDER=none` = off | `USE_AI`, or `AI_PROVIDER` = `none` | on |
 | Provider | `--ai-provider` | `AI_PROVIDER` | `PROVIDER` / `AI_PROVIDER` | Exchange: `anthropic`; Gmail: `openai` |
-| Model | `--ai-model` | `AI_MODEL` | `MODEL` / `AI_MODEL` | Exchange: `claude-opus-5-5`; Gmail: `gpt-5-nano` |
+| Model | `--ai-model` | `AI_MODEL` | `MODEL` / `AI_MODEL` | Exchange: `claude-opus-5-5`; Gmail: `gpt-6-luna` |
 | Endpoint | `--ai-base-url` | `AI_BASE_URL` | `BASE_URL` / `AI_BASE_URL` | Exchange: Claude API; Gmail: `https://api.openai.com/v1` |
 | API key | — | `AI_API_KEY` (or `ANTHROPIC_API_KEY`) | `API_KEY` / Script Property `AI_API_KEY` | — |
 | Effort (Claude effort / OpenAI `reasoning_effort`) | `--ai-effort` | `AI_EFFORT` | `EFFORT` / `AI_EFFORT` | `low` |
@@ -286,7 +286,7 @@ Plain bulk delete removes everything a query or folder matches, including the bi
 
 ### Gmail — `smart_deleter.gs`
 
-Defaults: unread mail (`SEARCH_QUERY: 'is:unread'`), AI on, OpenAI API with `gpt-5-nano`. To start, the only thing to fill in is your OpenAI key.
+Defaults: unread mail (`SEARCH_QUERY: 'is:unread'`), AI on, OpenAI API with `gpt-6-luna`. To start, the only thing to fill in is your OpenAI key.
 
 1. Create a new project at https://script.google.com/ and paste in `smart_deleter.gs`.
 2. Put your OpenAI API key into `CONFIG.API_KEY` at the top. Optionally change `SEARCH_QUERY`, `MODEL`, or the mode: `USE_AI: false` (rules only, no key needed). Edit `PROTECTION_RULES` if needed. For the Claude API set `PROVIDER: 'anthropic'`, `BASE_URL: ''` and e.g. `MODEL: 'claude-haiku-5-5'`.
@@ -295,7 +295,7 @@ Defaults: unread mail (`SEARCH_QUERY: 'is:unread'`), AI on, OpenAI API with `gpt
 5. Review `label:cleanup-delete` in Gmail. Remove that label (or add `cleanup-keep`) to anything you want to keep.
 6. Run `trashDeleteLabeled`. It checks the protection rules again and moves the rest to Trash.
 
-In rules-only mode no API key is needed and nothing is sent outside Gmail. Both functions schedule their own continuation before the ~6-minute Apps Script limit; `stopAll` cancels it. Threads that already have a label are skipped, so nothing is classified (or paid for) twice.
+In rules-only mode no API key is needed and nothing is sent outside Gmail. Progress is saved after every batch (checkpoint): labels go to Gmail right away and the totals are kept in the script's properties. You can stop at any time (the **Stop** button or `stopAll`) and run the same function again later — already labeled threads are skipped. `showProgress` prints the saved totals (classified, kept, marked, trashed, tokens), `resetProgress` clears them. By default (`AUTO_CONTINUE: false`, `MAX_THREADS_PER_RUN: 200`) each run handles up to 200 threads and stops, so you check the result and run it again. With `AUTO_CONTINUE: true` both functions schedule their own continuation before the ~6-minute Apps Script limit until everything is done; `MAX_THREADS_PER_RUN: 0` removes the per-run limit. Threads that already have a label are skipped, so nothing is classified (or paid for) twice.
 
 > **Local model with Gmail:** Apps Script runs on Google's servers, so `localhost` is not reachable from it. Expose your local server with a tunnel (e.g. `cloudflared tunnel --url http://localhost:11434`) and set `BASE_URL` to the tunnel URL, protected with an API key. The Exchange tools run on your machine and can use `localhost` directly.
 

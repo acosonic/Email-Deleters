@@ -10,8 +10,10 @@
  * Step 2 - review label:cleanup-delete in Gmail. Remove the label (or add cleanup-keep) from anything you want to keep.
  * Step 3 - trashDeleteLabeled(): moves threads labeled cleanup-delete to Trash (protection rules are checked again).
  *
- * Both functions continue by themselves (time trigger) when Apps Script's ~6 minute limit is near.
- * stopAll() removes those triggers.
+ * Progress is saved after every batch (labels + totals), so you can stop at any time (Stop button or stopAll())
+ * and continue later by running the same function again - labeled threads are skipped.
+ * With AUTO_CONTINUE = true both functions continue by themselves (time trigger) when Apps Script's ~6 minute
+ * limit is near; stopAll() removes those triggers. showProgress() prints the saved totals, resetProgress() clears them.
  *
  * Setup: paste your OpenAI API key into CONFIG.API_KEY below - that is all (defaults: OpenAI, unread mail, AI on).
  * Optional overrides in Project Settings -> Script Properties:
@@ -37,7 +39,7 @@ var CONFIG = {
   // 'anthropic' = Claude API (BASE_URL '' and e.g. MODEL 'claude-haiku-5-5') or an Anthropic-compatible server.
   // 'none'      = same as USE_AI: false.
   PROVIDER: 'openai',
-  MODEL: 'gpt-5-nano',
+  MODEL: 'gpt-6-luna',
   // OpenAI: 'https://api.openai.com/v1'. Claude API: ''. Apps Script runs on Google's servers, so a model
   // on your own machine must be reachable from the internet, e.g. through a tunnel:
   //   openai: 'https://your-tunnel.example.com/v1'      anthropic: 'https://your-tunnel.example.com'
@@ -51,7 +53,10 @@ var CONFIG = {
   PROTECT_STARRED: true,     // never delete starred threads
   PROTECT_IMPORTANT: false,  // never delete threads Gmail marks Important
   PROTECT_USER_LABELS: true, // never delete threads that carry any of your own labels
-  MAX_RUNTIME_MS: 4.5 * 60 * 1000
+  MAX_RUNTIME_MS: 4.5 * 60 * 1000,
+  AUTO_CONTINUE: false,      // false = stop at the time limit; run the function again yourself to continue.
+                             // true = continue by itself every minute until done (stopAll to cancel).
+  MAX_THREADS_PER_RUN: 200   // stop after this many threads per run (0 = no limit)
 };
 
 // Edit freely (or put the same JSON in the PROTECTION_RULES script property).
@@ -104,6 +109,63 @@ var RESULT_SCHEMA = {
   additionalProperties: false
 };
 
+// ------------------------------------------------------------------ saved progress (checkpoints)
+
+var PROGRESS_KEY_ = 'CLEANUP_PROGRESS';
+
+function loadProgress_() {
+  var raw = PropertiesService.getScriptProperties().getProperty(PROGRESS_KEY_);
+  return raw ? JSON.parse(raw) : { classified: 0, keptByRule: 0, keptByAi: 0, markedDelete: 0, trashed: 0,
+                                   rescued: 0, tokensIn: 0, tokensOut: 0, reasoning: 0, aiCalls: 0,
+                                   runs: 0, started: new Date().toISOString(), lastCheckpoint: '' };
+}
+
+function saveProgress_(p) {
+  p.lastCheckpoint = new Date().toISOString();
+  PropertiesService.getScriptProperties().setProperty(PROGRESS_KEY_, JSON.stringify(p));
+}
+
+/** Print the totals saved so far (across all runs). */
+function showProgress() {
+  var p = loadProgress_();
+  Logger.log('Saved progress since ' + p.started + ' (last checkpoint ' + (p.lastCheckpoint || 'none') + ', ' + p.runs + ' runs):');
+  Logger.log('  classified ' + p.classified + ' threads: kept by rules ' + p.keptByRule + ', kept by AI ' + p.keptByAi +
+             ', marked ' + CONFIG.DELETE_LABEL + ' ' + p.markedDelete);
+  Logger.log('  moved to Trash ' + p.trashed + ', rescued by rules before trashing ' + p.rescued);
+  Logger.log('  AI: ' + p.aiCalls + ' calls, tokens in ' + p.tokensIn + ', out ' + p.tokensOut +
+             (p.reasoning ? ' (reasoning ' + p.reasoning + ')' : ''));
+  var waiting = GmailApp.search('(' + CONFIG.SEARCH_QUERY + ') -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL, 0, 1);
+  Logger.log(waiting.length ? '  There are still unclassified threads - run classifyThreads to continue.'
+                            : '  Nothing left to classify for: ' + CONFIG.SEARCH_QUERY);
+}
+
+/** Clear the saved totals (labels in Gmail stay as they are). */
+function resetProgress() {
+  PropertiesService.getScriptProperties().deleteProperty(PROGRESS_KEY_);
+  Logger.log('Saved progress cleared. Labels in Gmail are unchanged.');
+}
+
+/** Stop now, or schedule the next run, depending on AUTO_CONTINUE. */
+function continueOrStop_(fn, why) {
+  if (CONFIG.AUTO_CONTINUE) {
+    Logger.log(why + ' - continuing automatically in about a minute (stopAll to cancel).');
+    scheduleContinuation_(fn);
+  } else {
+    removeTriggers_(fn);
+    Logger.log(why + ' - stopped. Run ' + fn + ' again to continue where it left off.');
+  }
+}
+
+// Token usage and timing in this run, for the progress log.
+var USAGE_ = { calls: 0, input: 0, output: 0, reasoning: 0, aiMs: 0, gmailMs: 0 };
+
+function secs_(ms) { return (ms / 1000).toFixed(1) + ' s'; }
+
+function usageText_() {
+  return 'tokens in ' + USAGE_.input + ', out ' + USAGE_.output +
+         (USAGE_.reasoning ? ' (of which reasoning ' + USAGE_.reasoning + ')' : '') + ', AI calls ' + USAGE_.calls;
+}
+
 // Models that accept the server-side refusal fallback.
 var FALLBACK_MODELS = ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'];
 
@@ -113,10 +175,13 @@ var FALLBACK_MODELS = ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5'
 function previewThreads() {
   var settings = getSettings_();
   var rules = loadRules_();
+  var t0 = Date.now();
+  Logger.log('Reading up to ' + CONFIG.PREVIEW_SIZE + ' threads for: ' + CONFIG.SEARCH_QUERY);
   var threads = GmailApp.search(CONFIG.SEARCH_QUERY, 0, CONFIG.PREVIEW_SIZE);
   var rows = [], pending = [];
 
-  threads.forEach(function (thread) {
+  threads.forEach(function (thread, n) {
+    if (n > 0 && n % 10 === 0) Logger.log('  read ' + n + '/' + threads.length + ' threads...');
     var info = threadInfo_(thread);
     var reason = protectedReason_(thread, info, rules);
     var row = { info: info, verdict: 'KEEP', why: '' };
@@ -125,6 +190,9 @@ function previewThreads() {
     else if (!settings.useAi) { row.verdict = 'DELETE'; row.why = 'no protection rule matched'; }
     else pending.push(row);
   });
+  Logger.log('Read ' + threads.length + ' threads from Gmail in ' + secs_(Date.now() - t0) + '; ' +
+             (rows.length - pending.length) + ' decided by rules, ' + pending.length + ' go to ' +
+             (settings.useAi ? settings.model : 'nobody (rules only)') + '.');
 
   for (var i = 0; i < pending.length; i += CONFIG.AI_BATCH_SIZE) {
     var chunk = pending.slice(i, i + CONFIG.AI_BATCH_SIZE);
@@ -144,7 +212,8 @@ function previewThreads() {
     });
   });
   Logger.log('Preview of ' + rows.length + ' threads (' + (settings.useAi ? 'rules + AI: ' + settings.model : 'rules only') +
-             '). Nothing was changed.');
+             ') in ' + secs_(Date.now() - t0) + '. AI time ' + secs_(USAGE_.aiMs) + ', ' + usageText_() +
+             '. Nothing was changed.');
 }
 
 /** Step 1: label threads cleanup-keep / cleanup-delete. Deletes nothing. */
@@ -161,7 +230,19 @@ function classifyThreads() {
     ? 'Mode: rules + AI (' + settings.provider + ' / ' + settings.model + ' @ ' + (settings.baseUrl || 'https://api.anthropic.com') + ')'
     : 'Mode: rules only (no AI)');
 
+  var batchNo = 0;
+  var saved = loadProgress_();
+  saved.runs++;
+  saveProgress_(saved);
+  Logger.log('Resuming: ' + saved.classified + ' threads classified in earlier runs.');
   while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
+    var doneThisRun = totals.rule + totals.keep + totals.del;
+    if (CONFIG.MAX_THREADS_PER_RUN && doneThisRun >= CONFIG.MAX_THREADS_PER_RUN) {
+      logTotals_(totals);
+      continueOrStop_('classifyThreads', 'Reached MAX_THREADS_PER_RUN (' + CONFIG.MAX_THREADS_PER_RUN + ')');
+      return;
+    }
+    var tRead = Date.now();
     var threads = GmailApp.search(query, 0, CONFIG.AI_BATCH_SIZE);
     if (threads.length === 0) {
       Logger.log('Done - nothing left to classify.');
@@ -170,7 +251,10 @@ function classifyThreads() {
       return;
     }
 
+    batchNo++;
     var keep = [], del = [], pending = [];
+    var before = { rule: totals.rule, keep: totals.keep, del: totals.del,
+                   input: USAGE_.input, output: USAGE_.output, reasoning: USAGE_.reasoning, calls: USAGE_.calls };
     threads.forEach(function (thread) {
       var info = threadInfo_(thread);
       var reason = protectedReason_(thread, info, rules);
@@ -182,6 +266,9 @@ function classifyThreads() {
         pending.push({ thread: thread, info: info });
       }
     });
+    USAGE_.gmailMs += Date.now() - tRead;
+    Logger.log('--- Batch ' + batchNo + ': read ' + threads.length + ' threads in ' + secs_(Date.now() - tRead) +
+               ', ' + pending.length + ' to ' + (settings.useAi ? 'AI' : 'delete (no rule)'));
 
     if (pending.length && !settings.useAi) {
       pending.forEach(function (p) {
@@ -200,11 +287,28 @@ function classifyThreads() {
 
     addLabel_(keepLabel, keep);
     addLabel_(deleteLabel, del);
+
+    // Checkpoint: labels are in Gmail; save the totals too.
+    saved = loadProgress_();
+    saved.keptByRule += totals.rule - before.rule;
+    saved.keptByAi += totals.keep - before.keep;
+    saved.markedDelete += totals.del - before.del;
+    saved.classified += threads.length;
+    saved.tokensIn += USAGE_.input - before.input;
+    saved.tokensOut += USAGE_.output - before.output;
+    saved.reasoning += USAGE_.reasoning - before.reasoning;
+    saved.aiCalls += USAGE_.calls - before.calls;
+    saveProgress_(saved);
+
+    var done = totals.rule + totals.keep + totals.del, elapsed = Date.now() - start;
+    Logger.log('=== Progress: ' + done + ' threads this run (keep ' + (totals.rule + totals.keep) + ', delete ' + totals.del +
+               ') in ' + secs_(elapsed) + ', ' + (elapsed / 1000 / done).toFixed(2) + ' s/thread. Gmail ' +
+               secs_(USAGE_.gmailMs) + ', AI ' + secs_(USAGE_.aiMs) + '. ' + usageText_());
+    Logger.log('    checkpoint saved: ' + saved.classified + ' classified in total (' + saved.markedDelete + ' marked delete)');
   }
 
   logTotals_(totals);
-  Logger.log('Time limit near - continuing in about a minute.');
-  scheduleContinuation_('classifyThreads');
+  continueOrStop_('classifyThreads', 'Time limit near');
 }
 
 /** Step 3: move threads labeled cleanup-delete to Trash (after you reviewed them). */
@@ -215,8 +319,15 @@ function trashDeleteLabeled() {
   var deleteLabel = getOrCreateLabel_(CONFIG.DELETE_LABEL);
   var query = 'label:' + CONFIG.DELETE_LABEL + ' -label:' + CONFIG.KEEP_LABEL;
   var trashed = 0;
+  var saved = loadProgress_();
+  saved.runs++;
+  saveProgress_(saved);
 
   while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
+    if (CONFIG.MAX_THREADS_PER_RUN && trashed >= CONFIG.MAX_THREADS_PER_RUN) {
+      continueOrStop_('trashDeleteLabeled', 'Reached MAX_THREADS_PER_RUN (' + CONFIG.MAX_THREADS_PER_RUN + '); moved ' + trashed);
+      return;
+    }
     var threads = GmailApp.search(query, 0, 100);
     if (threads.length === 0) {
       Logger.log('Done. Moved to Trash: ' + trashed + '.');
@@ -238,13 +349,16 @@ function trashDeleteLabeled() {
     if (toTrash.length) {
       GmailApp.moveThreadsToTrash(toTrash);
       trashed += toTrash.length;
-      Logger.log('Moved to Trash: ' + trashed);
       Utilities.sleep(Math.floor(Math.random() * 3000));
     }
+    saved = loadProgress_();
+    saved.trashed += toTrash.length;
+    saved.rescued += rescued.length;
+    saveProgress_(saved);
+    Logger.log('Moved to Trash this run: ' + trashed + ' (total ' + saved.trashed + ') - checkpoint saved');
   }
 
-  Logger.log('Time limit near - continuing in about a minute. Moved so far: ' + trashed + '.');
-  scheduleContinuation_('trashDeleteLabeled');
+  continueOrStop_('trashDeleteLabeled', 'Time limit near; moved ' + trashed + ' this run');
 }
 
 /** Stop automatic continuation of both steps. */
@@ -345,7 +459,13 @@ function askModel_(settings, rules, infos) {
   if (rules.ai_instructions) system += '\n\nAdditional instructions from the mailbox owner:\n' + rules.ai_instructions;
   var user = 'Classify these emails:\n' + JSON.stringify(items);
 
+  var t0 = Date.now(), before = USAGE_.output;
   var text = settings.provider === 'openai' ? callOpenAI_(settings, system, user) : callAnthropic_(settings, system, user);
+  var ms = Date.now() - t0;
+  USAGE_.aiMs += ms;
+  USAGE_.calls++;
+  Logger.log('    AI answered ' + infos.length + ' emails in ' + secs_(ms) + ' (' + (ms / 1000 / infos.length).toFixed(2) +
+             ' s/email, ' + (USAGE_.output - before) + ' output tokens)');
   return parseVerdicts_(text);
 }
 
@@ -367,6 +487,10 @@ function callAnthropic_(settings, system, user) {
   }
 
   var data = fetchJson_((settings.baseUrl || 'https://api.anthropic.com') + '/v1/messages', headers, body);
+  if (data.usage) {
+    USAGE_.input += (data.usage.input_tokens || 0) + (data.usage.cache_read_input_tokens || 0);
+    USAGE_.output += data.usage.output_tokens || 0;
+  }
   if (data.stop_reason === 'refusal') {
     Logger.log('Model declined this batch - all of it is kept.');
     return null;
@@ -396,11 +520,20 @@ function callOpenAI_(settings, system, user) {
   }
   var data = fetchJson_(settings.baseUrl + '/chat/completions', headers, body,
                         ['temperature', 'reasoning_effort', 'response_format']);
+  if (data.usage) {
+    USAGE_.input += data.usage.prompt_tokens || 0;
+    USAGE_.output += data.usage.completion_tokens || 0;
+    USAGE_.reasoning += (data.usage.completion_tokens_details && data.usage.completion_tokens_details.reasoning_tokens) || 0;
+  }
   return data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : null;
 }
 
+// Parameters the model rejected once in this run; not sent again.
+var DROPPED_ = {};
+
 /** POST JSON. If the server rejects one of `optional` parameters (HTTP 400 naming it), drop it and retry. */
 function fetchJson_(url, headers, body, optional) {
+  Object.keys(DROPPED_).forEach(function (k) { delete body[k]; });
   for (var attempt = 0; attempt < 4; attempt++) {
     var resp = UrlFetchApp.fetch(url, {
       method: 'post',
@@ -414,8 +547,11 @@ function fetchJson_(url, headers, body, optional) {
       return body.hasOwnProperty(k) && text.indexOf(k) !== -1;
     })[0];
     if (unsupported) {
-      Logger.log(body.model + " does not accept '" + unsupported + "' - retrying without it.");
+      Logger.log('    ' + body.model + " does not accept '" + unsupported + "'" +
+                 (unsupported === 'reasoning_effort' ? " = '" + body.reasoning_effort + "'" : '') +
+                 ' - retrying without it (set EFFORT to a value it accepts, e.g. none/minimal/low).');
       delete body[unsupported];
+      DROPPED_[unsupported] = true;
       continue;
     }
     if (code >= 400) throw new Error('AI endpoint returned ' + code + ': ' + text.slice(0, 500));
