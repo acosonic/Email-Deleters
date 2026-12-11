@@ -36,10 +36,11 @@
   "body_keywords": [],
 
   "delete_senders": [
-    "notifications@github.com"
+    "notifications@github.com",
+    "redmine"
   ],
 
-  "delete_subject_keywords": [],
+  "delete_subject_keywords": [" - task #", " - bug #", " - feature #", " - support #"],
 
   "ai_instructions": ""
 }

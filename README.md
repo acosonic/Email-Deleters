@@ -254,8 +254,8 @@ Plain bulk delete removes everything a query or folder matches, including the bi
   "senders": ["mts", "eracun", "bancaintesa", "raiffeisen", "paypal", "anydesk billing"],
   "subject_keywords": ["racun", "faktura", "izvod", "uplatnica", "ugovor", "invoice", "receipt"],
   "body_keywords": [],
-  "delete_senders": ["notifications@github.com"],
-  "delete_subject_keywords": [],
+  "delete_senders": ["notifications@github.com", "redmine"],
+  "delete_subject_keywords": [" - task #", " - bug #"],
   "ai_instructions": "Keep everything from my clients at example.com."
 }
 ```

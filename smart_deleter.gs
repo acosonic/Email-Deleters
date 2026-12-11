@@ -57,6 +57,7 @@ var CONFIG = {
   PROTECT_STARRED: true,     // never delete starred threads
   PROTECT_IMPORTANT: false,  // never delete threads Gmail marks Important
   PROTECT_USER_LABELS: true, // never delete threads that carry any of your own labels
+  READ_BODY: true,           // send ~300 characters of text to the AI; false = sender + subject only (faster)
   MAX_RUNTIME_MS: 4.5 * 60 * 1000,
   LABEL_FIRST: false,        // false = move DELETE threads straight to Trash, no labels.
                              // true  = only label cleanup-keep / cleanup-delete; trashDeleteLabeled() deletes later.
@@ -74,8 +75,9 @@ var PROTECTION_RULES = {
                      'invoice', 'receipt', 'statement', 'contract'],
   body_keywords: [],
   // Always deleted without asking the AI (protection above still wins). Matched against sender name and address.
-  delete_senders: ['notifications@github.com'],
-  delete_subject_keywords: [],
+  delete_senders: ['notifications@github.com', 'redmine'],
+  // Redmine subjects look like "[Project - Task #123] ..."
+  delete_subject_keywords: [' - task #', ' - bug #', ' - feature #', ' - support #'],
   ai_instructions: ''
 };
 
@@ -203,9 +205,9 @@ function previewThreads() {
   var threads = GmailApp.search(CONFIG.SEARCH_QUERY, 0, CONFIG.PREVIEW_SIZE);
   var rows = [], pending = [];
 
+  var infos = readInfos_(threads);
   threads.forEach(function (thread, n) {
-    if (n > 0 && n % 10 === 0) Logger.log('  read ' + n + '/' + threads.length + ' threads...');
-    var info = threadInfo_(thread);
+    var info = infos[n];
     var reason = protectedReason_(thread, info, rules);
     var row = { info: info, verdict: 'KEEP', why: '' };
     rows.push(row);
@@ -292,8 +294,9 @@ function classifyThreads() {
     var keep = [], del = [], pending = [];
     var before = { rule: totals.rule, keep: totals.keep, del: totals.del,
                    input: USAGE_.input, output: USAGE_.output, reasoning: USAGE_.reasoning, calls: USAGE_.calls };
+    var infos = readInfos_(threads);
     threads.forEach(function (thread, i) {
-      var info = threadInfo_(thread);
+      var info = infos[i];
       var reason = protectedReason_(thread, info, rules);
       if (reason) {
         keep.push(thread);
@@ -309,6 +312,7 @@ function classifyThreads() {
     });
     USAGE_.gmailMs += Date.now() - tRead;
     Logger.log('--- Batch ' + batchNo + ': read ' + threads.length + ' threads in ' + secs_(Date.now() - tRead) +
+               ' (messages ' + secs_(READ_MS_.messages) + ', text ' + secs_(READ_MS_.bodies) + ' so far this run)' +
                ', ' + pending.length + ' to ' + (settings.useAi ? 'AI' : 'delete (no rule)'));
 
     if (pending.length && !settings.useAi) {
@@ -395,9 +399,10 @@ function trashDeleteLabeled() {
     }
 
     var toTrash = [], rescued = [];
-    threads.forEach(function (thread) {
+    var infos = readInfos_(threads);
+    threads.forEach(function (thread, i) {
       // Check the rules again: they may have been edited since classification.
-      if (protectedReason_(thread, threadInfo_(thread), rules)) rescued.push(thread); else toTrash.push(thread);
+      if (protectedReason_(thread, infos[i], rules)) rescued.push(thread); else toTrash.push(thread);
     });
 
     if (rescued.length) {
@@ -482,26 +487,59 @@ function normalize_(text) {
   return s.replace(/\s+/g, ' ').trim();
 }
 
-function threadInfo_(thread) {
-  var msg = thread.getMessages()[0];
-  return {
-    from: msg.getFrom(),
-    subject: thread.getFirstMessageSubject() || '',
-    date: thread.getLastMessageDate().toISOString().slice(0, 10),
-    preview: (msg.getPlainBody() || '').replace(/\s+/g, ' ').slice(0, 300)
-  };
+// Gmail read timing in this run (messages vs. text bodies), for the progress log.
+var READ_MS_ = { messages: 0, bodies: 0 };
+
+/** Read sender, subject, date, starred flag and a text preview for many threads with one Gmail call. */
+function readInfos_(threads) {
+  var t0 = Date.now();
+  var lists = threads.length ? GmailApp.getMessagesForThreads(threads) : [];
+  var infos = lists.map(function (msgs) {
+    var first = msgs[0], last = msgs[msgs.length - 1];
+    return {
+      from: first.getFrom(),
+      subject: first.getSubject() || '',
+      date: last.getDate().toISOString().slice(0, 10),
+      starred: CONFIG.PROTECT_STARRED && msgs.some(function (m) { return m.isStarred(); }),
+      preview: '',
+      _first: first
+    };
+  });
+  var t1 = Date.now();
+  READ_MS_.messages += t1 - t0;
+  if (CONFIG.READ_BODY) {
+    infos.forEach(function (info) {
+      info.preview = (info._first.getPlainBody() || '').replace(/\s+/g, ' ').slice(0, 300);
+    });
+    READ_MS_.bodies += Date.now() - t1;
+  }
+  infos.forEach(function (info) { delete info._first; });
+  return infos;
+}
+
+var USER_LABELED_ = null;
+
+/** IDs of matching threads that carry one of your own labels - one search per run instead of a call per thread. */
+function userLabeledIds_() {
+  if (USER_LABELED_) return USER_LABELED_;
+  USER_LABELED_ = {};
+  if (!CONFIG.PROTECT_USER_LABELS) return USER_LABELED_;
+  var t0 = Date.now(), n = 0;
+  var q = '(' + CONFIG.SEARCH_QUERY + ') has:userlabels -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL;
+  for (var start = 0; start < 5000; start += 500) {
+    var page = GmailApp.search(q, start, 500);
+    page.forEach(function (t) { USER_LABELED_[t.getId()] = true; });
+    n += page.length;
+    if (page.length < 500) break;
+  }
+  Logger.log('Found ' + n + ' threads with your own labels (always kept) in ' + secs_(Date.now() - t0) + '.');
+  return USER_LABELED_;
 }
 
 function protectedReason_(thread, info, rules) {
-  if (CONFIG.PROTECT_STARRED && thread.hasStarredMessages()) return 'starred';
+  if (info.starred) return 'starred';
   if (CONFIG.PROTECT_IMPORTANT && thread.isImportant()) return 'marked important';
-  if (CONFIG.PROTECT_USER_LABELS) {
-    var own = thread.getLabels().filter(function (l) {
-      var n = l.getName();
-      return n !== CONFIG.KEEP_LABEL && n !== CONFIG.DELETE_LABEL;
-    });
-    if (own.length) return 'has label ' + own[0].getName();
-  }
+  if (CONFIG.PROTECT_USER_LABELS && userLabeledIds_()[thread.getId()]) return 'has one of your labels';
   var checks = [['sender', rules.senders, info.from], ['subject', rules.subject_keywords, info.subject],
                 ['text', rules.body_keywords, info.preview]];
   for (var c = 0; c < checks.length; c++) {
@@ -674,5 +712,6 @@ function removeTriggers_(fn) {
 }
 
 function logTotals_(t) {
-  Logger.log('This run - kept by rules: ' + t.rule + ', kept by AI: ' + t.keep + ', marked ' + CONFIG.DELETE_LABEL + ': ' + t.del);
+  Logger.log('This run - kept by rules: ' + t.rule + ', kept by AI: ' + t.keep + ', ' +
+             (CONFIG.LABEL_FIRST ? 'marked ' + CONFIG.DELETE_LABEL : 'moved to Trash') + ': ' + t.del);
 }
