@@ -12,3 +12,6 @@ venv/
 
 # AI classifier output (contains senders and subjects of your email)
 *_verdicts.csv
+
+# gmail_imap.py progress (message IDs of your mailbox)
+gmail_imap_state.json

@@ -302,6 +302,26 @@ Defaults: unread mail (`SEARCH_QUERY: 'is:unread'`), AI on, OpenAI API with `gpt
 
 In rules-only mode no API key is needed and nothing is sent outside Gmail. Progress is saved after every batch (checkpoint): labels go to Gmail right away and the totals are kept in the script's properties. You can stop at any time (the **Stop** button or `stopAll`) and run the same function again later — already labeled threads are skipped. `showProgress` prints the saved totals (classified, kept, marked, trashed, tokens), `resetProgress` clears them. By default (`AUTO_CONTINUE: false`, `MAX_THREADS_PER_RUN: 200`) each run handles up to 200 threads and stops, so you check the result and run it again. With `AUTO_CONTINUE: true` both functions schedule their own continuation before the ~6-minute Apps Script limit until everything is done; `MAX_THREADS_PER_RUN: 0` removes the per-run limit. Threads that already have a label are skipped, so nothing is classified (or paid for) twice.
 
+### Gmail over IMAP — `gmail_imap.py` (recommended for large mailboxes)
+
+Apps Script stops after 6 minutes per run and has a daily Gmail quota (`Service invoked too many times for one day: gmail`). `gmail_imap.py` does the same job from your own machine over IMAP, with no such limits: it goes through all matching mail in one run, fetching headers for hundreds of messages per request. It uses the same `protection_rules.json` (including `delete_senders`) and the same AI settings as the Exchange tools, and can use a local model.
+
+- Messages stay **unread** (everything is read with `BODY.PEEK`). Starred messages and messages with your own labels are always kept.
+- `run` moves DELETE messages to Gmail's Trash (recoverable for 30 days). Progress is saved after every batch to `gmail_imap_state.json`; press Ctrl+C and run the same command again to continue.
+- Login uses a Gmail **app password** (Google account → Security → 2-Step Verification → App passwords), from `GMAIL_APP_PASSWORD` or typed at the prompt.
+
+```bash
+export AI_PROVIDER=openai AI_BASE_URL=https://api.openai.com/v1 AI_API_KEY=sk-... AI_MODEL=gpt-6-luna
+
+python gmail_imap.py --user you@gmail.com preview                 # first 50 decisions, nothing changed
+python gmail_imap.py --user you@gmail.com run --limit 200         # 200 messages, then stop
+python gmail_imap.py --user you@gmail.com run                     # everything matching is:unread
+python gmail_imap.py --user you@gmail.com --query "category:promotions older_than:1y" run --no-ai
+python gmail_imap.py --user you@gmail.com reset                   # forget saved progress for the query
+```
+
+Options: `--query` (Gmail search, default `is:unread`), `--batch` (messages per IMAP request, default 200), `--no-body` (AI sees sender + subject only), `--ignore-labels`, plus the AI options from the table above (`--no-ai`, `--ai-provider`, `--ai-model`, ...).
+
 > **Local model with Gmail:** Apps Script runs on Google's servers, so `localhost` is not reachable from it. Expose your local server with a tunnel (e.g. `cloudflared tunnel --url http://localhost:11434`) and set `BASE_URL` to the tunnel URL, protected with an API key. The Exchange tools run on your machine and can use `localhost` directly.
 
 ### Exchange — `classify` and `delete --verdicts` / `--protect` / `--ai`

@@ -161,6 +161,7 @@ class Classifier:
         self.batch_size = max(1, int(batch_size))
         self.rules = rules or load_rules()
         self._client = None
+        self._dropped = set()  # parameters the endpoint rejected once; not sent again
 
     @classmethod
     def from_args(cls, args, use_ai=True):
@@ -374,6 +375,8 @@ class Classifier:
                 body["reasoning_effort"] = self.effort
         else:
             body["temperature"] = 0
+        for k in self._dropped:
+            body.pop(k, None)
         try:
             for _ in range(4):
                 r = requests.post(f"{self.base_url}/chat/completions", headers=headers, json=body, timeout=600)
@@ -384,6 +387,7 @@ class Classifier:
                     break
                 print(f"[INFO] {self.model} does not accept '{unsupported}' - retrying without it.", file=sys.stderr)
                 body.pop(unsupported)
+                self._dropped.add(unsupported)
         except requests.RequestException as e:
             sys.exit(f"AI: cannot reach {self.base_url}: {e}")
         if r.status_code >= 400:
