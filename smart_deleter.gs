@@ -58,7 +58,7 @@ var CONFIG = {
   PROTECT_IMPORTANT: false,  // never delete threads Gmail marks Important
   PROTECT_USER_LABELS: true, // never delete threads that carry any of your own labels
   READ_BODY: true,           // send ~300 characters of text to the AI; false = sender + subject only (faster)
-  MAX_RUNTIME_MS: 4.5 * 60 * 1000,
+  MAX_RUNTIME_MS: 4 * 60 * 1000,   // Apps Script kills a run at 6 min; stay well below
   LABEL_FIRST: false,        // false = move DELETE threads straight to Trash, no labels.
                              // true  = only label cleanup-keep / cleanup-delete; trashDeleteLabeled() deletes later.
   AUTO_CONTINUE: false,      // false = stop at the time limit; run the function again yourself to continue.
@@ -198,6 +198,7 @@ var FALLBACK_MODELS = ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5'
 
 /** Step 0: log what would be kept and what deleted for the first PREVIEW_SIZE threads. Changes nothing. */
 function previewThreads() {
+  RUN_START_ = Date.now();
   var settings = getSettings_();
   var rules = loadRules_();
   var t0 = Date.now();
@@ -245,7 +246,8 @@ function previewThreads() {
 
 /** Step 1: label threads cleanup-keep / cleanup-delete. Deletes nothing. */
 function classifyThreads() {
-  var start = Date.now();
+  var start = RUN_START_ = Date.now();
+  var slowestBatch = 0;
   var settings = getSettings_();
   var rules = loadRules_();
   var labelFirst = CONFIG.LABEL_FIRST;
@@ -270,7 +272,7 @@ function classifyThreads() {
   saveProgress_(saved);
   Logger.log('Starting at ' + saved.classified + ' of ' + (saved.total || '?') + ' (' + pct_(saved.classified, saved.total) +
              ' done). This run: up to ' + (CONFIG.MAX_THREADS_PER_RUN || 'all') + ' threads.');
-  while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
+  while (timeLeft_() > slowestBatch * 1.3) {
     var doneThisRun = totals.rule + totals.keep + totals.del;
     if (CONFIG.MAX_THREADS_PER_RUN && doneThisRun >= CONFIG.MAX_THREADS_PER_RUN) {
       logTotals_(totals);
@@ -331,6 +333,17 @@ function classifyThreads() {
       });
     }
 
+    // Your own labels protect a thread: checked only for the ones about to be deleted (one call each).
+    del = del.filter(function (thread) {
+      var own = ownLabel_(thread);
+      if (!own) return true;
+      keep.push(thread);
+      totals.del--;
+      totals.rule++;
+      Logger.log('    kept instead: "' + thread.getFirstMessageSubject() + '" has your label ' + own);
+      return false;
+    });
+
     if (labelFirst) {
       addLabel_(keepLabel, keep);
       addLabel_(deleteLabel, del);
@@ -355,6 +368,7 @@ function classifyThreads() {
     saved.aiCalls += USAGE_.calls - before.calls;
     saveProgress_(saved);
 
+    slowestBatch = Math.max(slowestBatch, Date.now() - tRead);
     var done = totals.rule + totals.keep + totals.del, elapsed = Date.now() - start;
     var perThread = elapsed / 1000 / done;
     if (saved.total && saved.classified > saved.total) saved.total = saved.classified;
@@ -374,7 +388,8 @@ function classifyThreads() {
 
 /** Step 3: move threads labeled cleanup-delete to Trash (after you reviewed them). */
 function trashDeleteLabeled() {
-  var start = Date.now();
+  var start = RUN_START_ = Date.now();
+  var slowestBatch = 0;
   var rules = loadRules_();
   var keepLabel = getOrCreateLabel_(CONFIG.KEEP_LABEL);
   var deleteLabel = getOrCreateLabel_(CONFIG.DELETE_LABEL);
@@ -386,7 +401,8 @@ function trashDeleteLabeled() {
   Logger.log('Moving threads labeled ' + CONFIG.DELETE_LABEL + ' to Trash. This run: up to ' +
              (CONFIG.MAX_THREADS_PER_RUN || 'all') + '.');
 
-  while (Date.now() - start < CONFIG.MAX_RUNTIME_MS) {
+  while (timeLeft_() > slowestBatch * 1.3) {
+    var tBatch = Date.now();
     if (CONFIG.MAX_THREADS_PER_RUN && trashed >= CONFIG.MAX_THREADS_PER_RUN) {
       continueOrStop_('trashDeleteLabeled', 'Reached MAX_THREADS_PER_RUN (' + CONFIG.MAX_THREADS_PER_RUN + '); moved ' + trashed);
       return;
@@ -402,7 +418,7 @@ function trashDeleteLabeled() {
     var infos = readInfos_(threads);
     threads.forEach(function (thread, i) {
       // Check the rules again: they may have been edited since classification.
-      if (protectedReason_(thread, infos[i], rules)) rescued.push(thread); else toTrash.push(thread);
+      if (protectedReason_(thread, infos[i], rules) || ownLabel_(thread)) rescued.push(thread); else toTrash.push(thread);
     });
 
     if (rescued.length) {
@@ -422,6 +438,7 @@ function trashDeleteLabeled() {
     Logger.log('=== Moved to Trash ' + trashed + ' this run' +
                (rescued.length ? ', ' + rescued.length + ' rescued by rules' : '') +
                ' | all runs: ' + saved.trashed + ' - checkpoint saved');
+    slowestBatch = Math.max(slowestBatch, Date.now() - tBatch);
   }
 
   continueOrStop_('trashDeleteLabeled', 'Time limit near; moved ' + trashed + ' this run');
@@ -508,38 +525,35 @@ function readInfos_(threads) {
   var t1 = Date.now();
   READ_MS_.messages += t1 - t0;
   if (CONFIG.READ_BODY) {
+    var skipped = 0;
     infos.forEach(function (info) {
+      if (timeLeft_() < 60 * 1000) { skipped++; return; }  // keep a minute for the AI call and the checkpoint
       info.preview = (info._first.getPlainBody() || '').replace(/\s+/g, ' ').slice(0, 300);
     });
+    if (skipped) Logger.log('    time is short - ' + skipped + ' threads go to the AI without text');
     READ_MS_.bodies += Date.now() - t1;
   }
   infos.forEach(function (info) { delete info._first; });
   return infos;
 }
 
-var USER_LABELED_ = null;
-
-/** IDs of matching threads that carry one of your own labels - one search per run instead of a call per thread. */
-function userLabeledIds_() {
-  if (USER_LABELED_) return USER_LABELED_;
-  USER_LABELED_ = {};
-  if (!CONFIG.PROTECT_USER_LABELS) return USER_LABELED_;
-  var t0 = Date.now(), n = 0;
-  var q = '(' + CONFIG.SEARCH_QUERY + ') has:userlabels -label:' + CONFIG.KEEP_LABEL + ' -label:' + CONFIG.DELETE_LABEL;
-  for (var start = 0; start < 5000; start += 500) {
-    var page = GmailApp.search(q, start, 500);
-    page.forEach(function (t) { USER_LABELED_[t.getId()] = true; });
-    n += page.length;
-    if (page.length < 500) break;
-  }
-  Logger.log('Found ' + n + ' threads with your own labels (always kept) in ' + secs_(Date.now() - t0) + '.');
-  return USER_LABELED_;
+/** Your own labels on a thread (ignoring the cleanup labels). Called only for threads about to be deleted. */
+function ownLabel_(thread) {
+  if (!CONFIG.PROTECT_USER_LABELS) return null;
+  var own = thread.getLabels().filter(function (l) {
+    var n = l.getName();
+    return n !== CONFIG.KEEP_LABEL && n !== CONFIG.DELETE_LABEL;
+  });
+  return own.length ? own[0].getName() : null;
 }
+
+var RUN_START_ = Date.now();
+
+function timeLeft_() { return CONFIG.MAX_RUNTIME_MS - (Date.now() - RUN_START_); }
 
 function protectedReason_(thread, info, rules) {
   if (info.starred) return 'starred';
   if (CONFIG.PROTECT_IMPORTANT && thread.isImportant()) return 'marked important';
-  if (CONFIG.PROTECT_USER_LABELS && userLabeledIds_()[thread.getId()]) return 'has one of your labels';
   var checks = [['sender', rules.senders, info.from], ['subject', rules.subject_keywords, info.subject],
                 ['text', rules.body_keywords, info.preview]];
   for (var c = 0; c < checks.length; c++) {
