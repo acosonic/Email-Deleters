@@ -147,7 +147,8 @@ def own_labels(labels):
     result = []
     for quoted, bare in names:
         name = quoted or bare
-        if name and not name.startswith("\\"):
+        # system labels start with a backslash; cleanup-keep / cleanup-delete come from smart_deleter.gs
+        if name and not name.startswith("\\") and name.lower() not in ("cleanup-keep", "cleanup-delete"):
             result.append(name)
     return result
 

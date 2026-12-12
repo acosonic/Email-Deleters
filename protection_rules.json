@@ -37,10 +37,11 @@
 
   "delete_senders": [
     "notifications@github.com",
-    "redmine"
+    "redmine",
+    "siem@"
   ],
 
-  "delete_subject_keywords": [" - task #", " - bug #", " - feature #", " - support #"],
+  "delete_subject_keywords": [" - task #", " - bug #", " - feature #", " - support #", "[unival siem]", "backup of virtualmin"],
 
   "ai_instructions": ""
 }

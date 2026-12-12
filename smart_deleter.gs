@@ -75,9 +75,9 @@ var PROTECTION_RULES = {
                      'invoice', 'receipt', 'statement', 'contract'],
   body_keywords: [],
   // Always deleted without asking the AI (protection above still wins). Matched against sender name and address.
-  delete_senders: ['notifications@github.com', 'redmine'],
+  delete_senders: ['notifications@github.com', 'redmine', 'siem@'],
   // Redmine subjects look like "[Project - Task #123] ..."
-  delete_subject_keywords: [' - task #', ' - bug #', ' - feature #', ' - support #'],
+  delete_subject_keywords: [' - task #', ' - bug #', ' - feature #', ' - support #', '[unival siem]', 'backup of virtualmin'],
   ai_instructions: ''
 };
 
