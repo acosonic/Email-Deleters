@@ -320,6 +320,8 @@ python gmail_imap.py --user you@gmail.com --query "category:promotions older_tha
 python gmail_imap.py --user you@gmail.com reset                   # forget saved progress for the query
 ```
 
+Shortcut: copy `.env.example` to `.env`, fill in `GMAIL_APP_PASSWORD` and `AI_API_KEY` (`.env` is git-ignored), then run `./gmail_cleanup.sh` (preview), `./gmail_cleanup.sh run --limit 200` or `./gmail_cleanup.sh run`. The script creates `.venv` and installs the requirements on first use.
+
 Options: `--query` (Gmail search, default `is:unread`), `--batch` (messages per IMAP request, default 200), `--no-body` (AI sees sender + subject only), `--ignore-labels`, plus the AI options from the table above (`--no-ai`, `--ai-provider`, `--ai-model`, ...).
 
 > **Local model with Gmail:** Apps Script runs on Google's servers, so `localhost` is not reachable from it. Expose your local server with a tunnel (e.g. `cloudflared tunnel --url http://localhost:11434`) and set `BASE_URL` to the tunnel URL, protected with an API key. The Exchange tools run on your machine and can use `localhost` directly.
