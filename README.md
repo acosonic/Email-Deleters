@@ -318,6 +318,7 @@ python gmail_imap.py --user you@gmail.com run --limit 200         # 200 messages
 python gmail_imap.py --user you@gmail.com run                     # everything matching is:unread
 python gmail_imap.py --user you@gmail.com --query "category:promotions older_than:1y" run --no-ai
 python gmail_imap.py --user you@gmail.com reset                   # forget saved progress for the query
+python gmail_imap.py --user you@gmail.com run --delete-rules-only # re-check all matching mail against the always-delete lists only (no AI)
 ```
 
 Shortcut: copy `.env.example` to `.env`, fill in `GMAIL_APP_PASSWORD` and `AI_API_KEY` (`.env` is git-ignored), then run `./gmail_cleanup.sh` (preview), `./gmail_cleanup.sh run --limit 200` or `./gmail_cleanup.sh run`. The script creates `.venv` and installs the requirements on first use.

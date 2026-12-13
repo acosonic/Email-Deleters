@@ -38,10 +38,15 @@
   "delete_senders": [
     "notifications@github.com",
     "redmine",
-    "siem@"
+    "siem@",
+    "app store connect",
+    "uptimerobot",
+    "hostedscan",
+    "fiverr"
   ],
 
-  "delete_subject_keywords": [" - task #", " - bug #", " - feature #", " - support #", "[unival siem]", "backup of virtualmin"],
+  "delete_subject_keywords": [" - task #", " - bug #", " - feature #", " - support #", "[unival siem]", "backup of virtualmin",
+                              "traffic-report-limit"],
 
   "ai_instructions": ""
 }

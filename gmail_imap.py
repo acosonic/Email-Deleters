@@ -203,8 +203,9 @@ def save_state(path, all_state, query, st):
 
 # ---------------------------------------------------------------- main work
 
-def decide(classifier, emails, protect_labels=True):
-    """Starred / labeled -> KEEP, then rules and AI via the shared classifier."""
+def decide(classifier, emails, protect_labels=True, delete_rules_only=False):
+    """Starred / labeled -> KEEP, then rules and AI via the shared classifier.
+    delete_rules_only: only the always-delete lists decide; everything else is KEEP and no AI is asked."""
     verdicts = {}
     rest = []
     for e in emails:
@@ -215,6 +216,15 @@ def decide(classifier, emails, protect_labels=True):
                                  "reason": f"has your label {e['own_labels'][0]}", "source": "rule"}
         else:
             rest.append(e)
+    if delete_rules_only:
+        for e in rest:
+            protected = ai_classifier.match_rules(classifier.rules, e)
+            reason = None if protected else ai_classifier.match_delete_rules(classifier.rules, e)
+            verdicts[e["id"]] = ({"verdict": "DELETE", "category": "always delete", "reason": reason, "source": "rule"}
+                                 if reason else
+                                 {"verdict": "KEEP", "category": "unchanged", "reason": protected or "no delete rule",
+                                  "source": "rule"})
+        return verdicts
     verdicts.update(classifier.classify(rest, progress=False))
     return verdicts
 
@@ -233,6 +243,9 @@ def run(args, preview=False):
     uids = search_uids(imap, args.query)
     all_state, st = load_state(args.state, args.query)
     done = set(st["done"])
+    if getattr(args, "delete_rules_only", False):
+        done = set()  # look at everything again, but only the always-delete lists decide
+        print("Delete-rules-only pass: no AI, everything not on an always-delete list stays.")
     todo = [u for u in uids if u not in done]
     if preview:
         todo = todo[:args.preview_size]
@@ -252,7 +265,8 @@ def run(args, preview=False):
             tb = time.time()
             emails = fetch_batch(imap, batch_uids, read_body=not args.no_body)
             t_read = time.time() - tb
-            verdicts = decide(classifier, emails, protect_labels=not args.ignore_labels)
+            verdicts = decide(classifier, emails, protect_labels=not args.ignore_labels,
+                              delete_rules_only=getattr(args, "delete_rules_only", False))
             t_ai = time.time() - tb - t_read
 
             delete_uids = []
@@ -275,8 +289,13 @@ def run(args, preview=False):
                 typ, data = imap.uid("MOVE", ",".join(delete_uids), quote(trash))
                 if typ != "OK":
                     raise RuntimeError(f"MOVE to Trash failed: {data}")
-            st["done"].extend(int(e["id"]) for e in emails if e["id"] not in delete_uids)
-            st["kept"] += len(emails) - len(delete_uids)
+            if not getattr(args, "delete_rules_only", False):
+                st["done"].extend(int(e["id"]) for e in emails if e["id"] not in delete_uids)
+                st["kept"] += len(emails) - len(delete_uids)
+            else:
+                drop = {int(u) for u in delete_uids}
+                st["done"] = [u for u in st["done"] if u not in drop]
+                st["kept"] -= len(delete_uids)
             st["trashed"] += len(delete_uids)
             save_state(args.state, all_state, args.query, st)
 
@@ -318,6 +337,8 @@ def main():
 
     r = sub.add_parser("run", help="Classify and move DELETE messages to Trash (resumable)")
     r.add_argument("--limit", type=int, default=None, help="Stop after N messages")
+    r.add_argument("--delete-rules-only", action="store_true",
+                   help="Re-check all matching mail against the always-delete lists only (no AI); the rest stays")
     ai_classifier.add_ai_args(r)
 
     st = sub.add_parser("reset", help="Forget saved progress for this query")
