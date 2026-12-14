@@ -1,8 +1,9 @@
-# Email Deleters — Bulk Email Deleter & Mailbox Size Audit for Gmail and Exchange
+# Email Deleters — Bulk Email Deleter & Mailbox Cleanup for Gmail, Any IMAP Mailbox and Exchange
 
 **Email Deleters** is a small set of free, open-source **bulk email deleter** and **mailbox size audit** tools for sysadmins and power users who need a fast **inbox cleanup**:
 
 - **Gmail** — Google Apps Scripts that bulk-delete thousands of Gmail threads matching any Gmail search query: `deleter.gs` deletes everything that matches, `smart_deleter.gs` first keeps what your protection rules (and optionally AI) say to keep.
+- **Any IMAP mailbox** — `imap_cleanup.py`, a Python CLI that cleans up any mailbox reachable over IMAP (Gmail, Dovecot / Virtualmin / cPanel hosting mail, Yahoo, iCloud, GMX, Zoho, Fastmail...) from your own machine: protection rules, always-delete lists, optional AI, resumable runs, Trash instead of permanent delete, and *mark as read*.
 - **Exchange On-Premises (EWS)** — a Python CLI that audits mailbox folder sizes, lists the largest messages and empties folders over Exchange Web Services.
 - **Exchange Online (Microsoft Graph API)** — a Python CLI that does the same for Microsoft 365 / Office 365 mailboxes, with secure device-code sign-in and no stored passwords.
 - **Both Exchange tools** can also delete selectively: keep what the protection rules match, with or without an AI classifier, and review a CSV before anything is deleted.
@@ -22,6 +23,7 @@ Use it to free up mailbox quota, clear out newsletters and notifications, find w
 - [Exchange On-Premises — `exchange_ews.py` (EWS)](#exchange-on-premises--exchange_ewspy-ews)
 - [Exchange Online — `exchange_online.py` (Microsoft Graph API)](#exchange-online--exchange_onlinepy-microsoft-graph-api)
 - [Smart cleanup: protection rules and AI](#smart-cleanup-protection-rules-and-ai)
+- [Any mailbox over IMAP — `imap_cleanup.py`](#any-mailbox-over-imap--imap_cleanuppy)
 - [License](#license)
 
 ---
@@ -34,10 +36,10 @@ Use it to free up mailbox quota, clear out newsletters and notifications, find w
 | `exchange_ews.py` | Exchange Server on-premises (EWS) | ✅ empties a folder | ✅ | ✅ | Username + password |
 | `exchange_online.py` | Exchange Online / Microsoft 365 (Graph API) | ✅ empties a folder | ✅ | ✅ | MSAL device-code flow (no stored credentials) |
 | `smart_deleter.gs` | Gmail / Google Workspace | ✅ rules only or rules + AI; straight to Trash (optional labels first) | — | — | Google account (+ AI endpoint key with AI) |
-| `gmail_imap.py` | Gmail over IMAP (runs on your machine) | ✅ rules only or rules + AI, resumable, no Apps Script quotas; can also mark mail as read | — | — | Gmail app password |
+| `imap_cleanup.py` | Any IMAP server — Gmail (detected), Dovecot / Virtualmin / cPanel, Yahoo, iCloud, GMX, Zoho... | ✅ rules only or rules + AI, moves to Trash, resumable, no Apps Script quotas; can also mark mail as read | — | — | IMAP password or app password |
 | `classify`, `delete --protect` / `--ai` | Both Exchange tools | ✅ only messages marked DELETE | — | — | as above (+ AI endpoint with AI) |
 
-`ai_classifier.py` (shared by the Exchange tools and `gmail_imap.py`) and `protection_rules.json` (your editable keep-list) belong to the smart cleanup features.
+`ai_classifier.py` (shared by the Exchange tools and `imap_cleanup.py`) and `protection_rules.json` (your editable keep-list) belong to the smart cleanup features.
 
 ---
 
@@ -47,7 +49,7 @@ Use it to free up mailbox quota, clear out newsletters and notifications, find w
 - A Google account and access to [Google Apps Script](https://script.google.com/). Nothing to install.
 - With AI: an API key for the Claude API, or your own model reachable over HTTPS.
 
-**Exchange tools (`exchange_ews.py`, `exchange_online.py`)**
+**Python tools (`imap_cleanup.py`, `exchange_ews.py`, `exchange_online.py`)**
 - Python 3.10 or newer.
 - Dependencies from `requirements.txt` (`exchangelib`, `requests`, `msal`, and `anthropic` — the last one is only used with the Claude API):
 
@@ -59,6 +61,7 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
+- **IMAP:** the server name (e.g. `mail.example.com`, `imap.gmail.com`), the login and the password. Gmail, Yahoo and iCloud need an app password.
 - **EWS:** the EWS endpoint URL of your Exchange server (usually `https://mail.example.com/EWS/Exchange.asmx`) and an account with access to the mailbox.
 - **Graph API:** an app registration in Microsoft Entra ID (Azure AD) — see [Azure app setup](#azure-app-setup).
 - **With AI (optional):** for the Claude API, sign in with `ant auth login` or set `ANTHROPIC_API_KEY`; for a local model, its URL (e.g. Ollama at `http://localhost:11434/v1`).
@@ -70,6 +73,7 @@ pip install -r requirements.txt
 > **⚠️ These tools delete email in bulk. Always test first.**
 
 - **Test your query or folder before deleting.** Paste the Gmail query into the Gmail search box, or run `audit` / `biggest` on Exchange to see exactly what will be affected.
+- **IMAP (`imap_cleanup.py`):** messages are moved to the server's **Trash** folder, never deleted permanently. How long Trash keeps them depends on the server (Gmail: 30 days; many hosting servers: until you empty it). On old servers without the IMAP `MOVE` command the tool copies to Trash and then expunges the originals — if the server also lacks `UIDPLUS`, that expunge removes **every** message already marked as deleted in that folder.
 - **Gmail:** threads are moved to **Trash**. Gmail permanently deletes Trash after 30 days — empty Trash yourself if you need the space back sooner, and restore from Trash if you made a mistake.
 - **Exchange (both tools):** in any folder other than *Deleted Items*, messages are **moved to Deleted Items**. When you run `delete` on *Deleted Items* itself, messages are **deleted from it**:
   - `exchange_ews.py` does a **hard delete** — the messages can't be recovered from Outlook.
@@ -304,31 +308,7 @@ Defaults: unread mail (`SEARCH_QUERY: 'is:unread'`), AI on, OpenAI API with `gpt
 
 In rules-only mode no API key is needed and nothing is sent outside Gmail. Progress is saved after every batch (checkpoint): labels go to Gmail right away and the totals are kept in the script's properties. You can stop at any time (the **Stop** button or `stopAll`) and run the same function again later — already labeled threads are skipped. `showProgress` prints the saved totals (classified, kept, marked, trashed, tokens), `resetProgress` clears them. By default (`AUTO_CONTINUE: false`, `MAX_THREADS_PER_RUN: 200`) each run handles up to 200 threads and stops, so you check the result and run it again. With `AUTO_CONTINUE: true` both functions schedule their own continuation before the ~6-minute Apps Script limit until everything is done; `MAX_THREADS_PER_RUN: 0` removes the per-run limit. Threads that already have a label are skipped, so nothing is classified (or paid for) twice.
 
-### Gmail over IMAP — `gmail_imap.py` (recommended for large mailboxes)
-
-Apps Script stops after 6 minutes per run and has a daily Gmail quota (`Service invoked too many times for one day: gmail`). `gmail_imap.py` does the same job from your own machine over IMAP, with no such limits: it goes through all matching mail in one run, fetching headers for hundreds of messages per request. It uses the same `protection_rules.json` (including `delete_senders`) and the same AI settings as the Exchange tools, and can use a local model.
-
-- Messages stay **unread** (everything is read with `BODY.PEEK`). Starred messages and messages with your own labels are always kept.
-- `run` moves DELETE messages to Gmail's Trash (recoverable for 30 days). Progress is saved after every batch to `gmail_imap_state.json`; press Ctrl+C and run the same command again to continue.
-- `run --delete-rules-only` goes through **all** matching mail again (ignoring saved progress) and trashes only what the always-delete lists match; no AI, nothing else changes. Use it after adding senders or subjects to `delete_senders` / `delete_subject_keywords`.
-- `mark-read` marks everything matching `--query` as read (`\Seen` flag) and deletes nothing — e.g. once the cleanup is done, to clear the unread counter. It can't be undone automatically: Gmail no longer knows which messages were unread.
-- Login uses a Gmail **app password** (Google account → Security → 2-Step Verification → App passwords), from `GMAIL_APP_PASSWORD` or typed at the prompt.
-
-```bash
-export AI_PROVIDER=openai AI_BASE_URL=https://api.openai.com/v1 AI_API_KEY=sk-... AI_MODEL=gpt-6-luna
-
-python gmail_imap.py --user you@gmail.com preview                 # first 50 decisions, nothing changed
-python gmail_imap.py --user you@gmail.com run --limit 200         # 200 messages, then stop
-python gmail_imap.py --user you@gmail.com run                     # everything matching is:unread
-python gmail_imap.py --user you@gmail.com --query "category:promotions older_than:1y" run --no-ai
-python gmail_imap.py --user you@gmail.com reset                   # forget saved progress for the query
-python gmail_imap.py --user you@gmail.com run --delete-rules-only # re-check all matching mail against the always-delete lists only (no AI)
-python gmail_imap.py --user you@gmail.com mark-read               # mark everything matching the query as read (deletes nothing)
-```
-
-Shortcut: copy `.env.example` to `.env`, fill in `GMAIL_APP_PASSWORD` and `AI_API_KEY` (`.env` is git-ignored), then run `./gmail_cleanup.sh` (preview), `./gmail_cleanup.sh run --limit 200`, `./gmail_cleanup.sh run`, `./gmail_cleanup.sh run --delete-rules-only` or `./gmail_cleanup.sh mark-read`. The script creates `.venv` and installs the requirements on first use.
-
-Options: `--query` (Gmail search, default `is:unread`), `--batch` (messages per IMAP request, default 200), `--no-body` (AI sees sender + subject only), `--ignore-labels`, plus the AI options from the table above (`--no-ai`, `--ai-provider`, `--ai-model`, ...).
+Gmail can also be cleaned up from your own machine, with no Apps Script limits — see [Any mailbox over IMAP](#any-mailbox-over-imap--imap_cleanuppy).
 
 > **Local model with Gmail:** Apps Script runs on Google's servers, so `localhost` is not reachable from it. Expose your local server with a tunnel (e.g. `cloudflared tunnel --url http://localhost:11434`) and set `BASE_URL` to the tunnel URL, protected with an API key. The Exchange tools run on your machine and can use `localhost` directly.
 
@@ -377,6 +357,74 @@ python exchange_online.py delete --folder "Inbox" --ai --rules my_rules.json
 ```
 
 Verdict CSV columns: `id, received, sender, subject, verdict, category, reason, source` (`source` is `rule` when the protection rules decided — kept, or not protected in rules-only mode — and `ai` when the model decided). Files matching `*_verdicts.csv` are git-ignored because they contain your email metadata.
+
+## Any mailbox over IMAP — `imap_cleanup.py`
+
+`imap_cleanup.py` cleans up **any mailbox reachable over IMAP** from your own machine: Gmail, your own mail server (Dovecot on Virtualmin, cPanel, Plesk, ISPConfig), Yahoo, iCloud, GMX, Zoho, Fastmail and others. It uses the same `protection_rules.json` (protection lists and always-delete lists) and the same AI settings as the other tools, and can use a local model. Unlike Apps Script it has no 6-minute limit or daily Gmail quota: it goes through all matching mail in one run, fetching hundreds of messages per request.
+
+- **Nothing is deleted permanently.** `run` moves DELETE messages to the server's Trash folder, found automatically (the `\Trash` special-use flag, or a folder named *Trash*, *Deleted Items*, *Deleted Messages*, *Obrisane poruke*...). Use `--trash NAME` to pick it yourself and `folders` to see what will be used.
+- **Messages stay unread** while they are classified (everything is read with `BODY.PEEK`). Flagged / starred messages are always kept.
+- **Resumable:** progress is saved after every batch to `imap_cleanup_state.json`, per account, folder and query. Press Ctrl+C and run the same command again to continue.
+- **Gmail is detected automatically** (`X-GM-EXT-1`): then `--query` takes Gmail search syntax (default `is:unread`), the tool goes through *All Mail* and messages with your own labels are kept. `--generic` turns that off.
+- **Other servers:** `--folder` picks the folder (default `INBOX`) and `--query` takes standard IMAP SEARCH criteria (default `UNSEEN`), e.g. `ALL`, `SEEN`, `UNSEEN BEFORE 01-Jan-2026`, `FROM "newsletter@shop.com"`, `SUBJECT "report"`, `LARGER 5000000`. Keep the criteria plain ASCII; the protection and delete rules still match letters like *č* and *š*.
+- `run --delete-rules-only` goes through **all** matching mail again (ignoring saved progress) and trashes only what the always-delete lists match; no AI, nothing else changes. Use it after adding entries to `delete_senders` / `delete_subject_keywords`.
+- `mark-read` marks everything matching `--query` as read (`\Seen` flag) and deletes nothing — e.g. to clear the unread counter once the cleanup is done. It can't be undone automatically: the server no longer knows which messages were unread.
+- **Password** comes from `IMAP_PASSWORD` (or the older `GMAIL_APP_PASSWORD`) or is typed at the prompt. Gmail, Yahoo and iCloud need an app password (Gmail: Google account → Security → 2-Step Verification → App passwords). Outlook.com and Microsoft 365 don't allow password login over IMAP — use `exchange_online.py` for them.
+
+| Command | What it does |
+|---|---|
+| `folders` | Lists the server's folders, the folder that will be cleaned up, the Trash folder and whether the server supports `MOVE` |
+| `preview [--preview-size N]` | Shows KEEP / DELETE for the first N (default 50) matching messages; changes nothing |
+| `run [--limit N]` | Classifies and moves DELETE messages to Trash; resumable |
+| `run --delete-rules-only` | Trashes only what the always-delete lists match (no AI) |
+| `mark-read` | Marks everything matching `--query` as read |
+| `reset` | Forgets saved progress for this account, folder and query |
+
+```bash
+# your own mail server (Virtualmin / cPanel / Dovecot), rules only
+python imap_cleanup.py --host mail.example.com --user me@example.com folders
+python imap_cleanup.py --host mail.example.com --user me@example.com preview --no-ai
+python imap_cleanup.py --host mail.example.com --user me@example.com --query "UNSEEN BEFORE 01-Jan-2026" run --no-ai
+python imap_cleanup.py --host mail.example.com --user me@example.com --folder INBOX.Newsletters --query ALL run
+
+# Gmail (Gmail search syntax), with AI
+export AI_PROVIDER=openai AI_BASE_URL=https://api.openai.com/v1 AI_API_KEY=sk-... AI_MODEL=gpt-6-luna
+python imap_cleanup.py --host imap.gmail.com --user you@gmail.com preview          # first 50 decisions, nothing changed
+python imap_cleanup.py --host imap.gmail.com --user you@gmail.com run --limit 200  # 200 messages, then stop
+python imap_cleanup.py --host imap.gmail.com --user you@gmail.com run              # everything matching is:unread
+python imap_cleanup.py --host imap.gmail.com --user you@gmail.com --query "category:promotions older_than:1y" run --no-ai
+python imap_cleanup.py --host imap.gmail.com --user you@gmail.com run --delete-rules-only
+python imap_cleanup.py --host imap.gmail.com --user you@gmail.com mark-read
+```
+
+`gmail_imap.py` is the same tool with `--host imap.gmail.com` already set, so `python gmail_imap.py --user you@gmail.com run` keeps working.
+
+**Shortcut with `.env`:** copy `.env.example` to `.env` and fill in `IMAP_HOST`, `IMAP_USER`, `IMAP_PASSWORD` and, with AI, `AI_API_KEY` (`.env` is git-ignored). Then:
+
+```bash
+./imap_cleanup.sh                        # preview
+./imap_cleanup.sh folders
+./imap_cleanup.sh run --limit 200
+./imap_cleanup.sh run
+./imap_cleanup.sh run --delete-rules-only
+./imap_cleanup.sh mark-read
+ENV_FILE=.env.work ./imap_cleanup.sh run # another account: one env file each (.env.* is git-ignored too)
+```
+
+The script creates `.venv` and installs the requirements on first use. Optional settings in `.env`: `IMAP_PORT`, `IMAP_FOLDER`, `IMAP_TRASH`, `IMAP_QUERY`. `./gmail_cleanup.sh` still works and is the same as `./imap_cleanup.sh` with Gmail as the default server; older `.env` files with `GMAIL_USER` / `GMAIL_APP_PASSWORD` are still read.
+
+Other options: `--port` (default 993), `--starttls` (port 143 upgraded with STARTTLS), `--batch` (messages per request, default 200), `--no-body` (AI sees sender + subject only), `--ignore-labels` (Gmail), `--state FILE`, plus the AI options from the [model table](#choosing-the-model-rules--ai-mode) (`--no-ai`, `--ai-provider`, `--ai-model`, ...).
+
+| Provider | `--host` | Password |
+|---|---|---|
+| Gmail / Google Workspace | `imap.gmail.com` | app password |
+| Your own server (Virtualmin, cPanel, Plesk...) | usually `mail.yourdomain.com` | mailbox password |
+| Yahoo Mail | `imap.mail.yahoo.com` | app password |
+| iCloud Mail | `imap.mail.me.com` | app-specific password |
+| GMX | `imap.gmx.net` | password (IMAP enabled in settings) |
+| Zoho Mail | `imap.zoho.eu` / `imap.zoho.com` | password or app password |
+| Fastmail | `imap.fastmail.com` | app password |
+| Outlook.com / Microsoft 365 | — | no password login over IMAP: use `exchange_online.py` |
 
 ---
 

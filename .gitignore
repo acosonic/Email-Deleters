@@ -9,9 +9,13 @@ venv/
 
 # Secrets / local config
 .env
+.env.*
+!.env.example
 
 # AI classifier output (contains senders and subjects of your email)
 *_verdicts.csv
 
-# gmail_imap.py progress (message IDs of your mailbox)
+# imap_cleanup.py / gmail_imap.py progress (message IDs of your mailbox)
+imap_cleanup_state.json
 gmail_imap_state.json
+*.json.tmp
