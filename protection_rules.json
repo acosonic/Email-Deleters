@@ -42,11 +42,18 @@
     "app store connect",
     "uptimerobot",
     "hostedscan",
-    "fiverr"
+    "fiverr",
+    "google.com",
+    "linkedin",
+    "notifications@stripe.com",
+    "privredna komora",
+    "privrednakomora",
+    "akademija pks"
   ],
 
   "delete_subject_keywords": [" - task #", " - bug #", " - feature #", " - support #", "[unival siem]", "backup of virtualmin",
-                              "traffic-report-limit"],
+                              "traffic-report-limit",
+                              " - zahtev #", " - podrska #", " - incident #", " - odrzavanje #"],
 
   "ai_instructions": ""
 }

@@ -33,10 +33,11 @@ Use it to free up mailbox quota, clear out newsletters and notifications, find w
 | `deleter.gs` | Gmail / Google Workspace | ✅ by Gmail search query (moves to Trash) | — | — | Google account (Apps Script permissions) |
 | `exchange_ews.py` | Exchange Server on-premises (EWS) | ✅ empties a folder | ✅ | ✅ | Username + password |
 | `exchange_online.py` | Exchange Online / Microsoft 365 (Graph API) | ✅ empties a folder | ✅ | ✅ | MSAL device-code flow (no stored credentials) |
-| `smart_deleter.gs` | Gmail / Google Workspace | ✅ rules only or rules + AI; labels first, then Trash | — | — | Google account (+ AI endpoint key with AI) |
+| `smart_deleter.gs` | Gmail / Google Workspace | ✅ rules only or rules + AI; straight to Trash (optional labels first) | — | — | Google account (+ AI endpoint key with AI) |
+| `gmail_imap.py` | Gmail over IMAP (runs on your machine) | ✅ rules only or rules + AI, resumable, no Apps Script quotas; can also mark mail as read | — | — | Gmail app password |
 | `classify`, `delete --protect` / `--ai` | Both Exchange tools | ✅ only messages marked DELETE | — | — | as above (+ AI endpoint with AI) |
 
-`ai_classifier.py` (shared by the Exchange tools) and `protection_rules.json` (your editable keep-list) belong to the smart cleanup features.
+`ai_classifier.py` (shared by the Exchange tools and `gmail_imap.py`) and `protection_rules.json` (your editable keep-list) belong to the smart cleanup features.
 
 ---
 
@@ -254,8 +255,8 @@ Plain bulk delete removes everything a query or folder matches, including the bi
   "senders": ["mts", "eracun", "bancaintesa", "raiffeisen", "paypal", "anydesk billing"],
   "subject_keywords": ["racun", "faktura", "izvod", "uplatnica", "ugovor", "invoice", "receipt"],
   "body_keywords": [],
-  "delete_senders": ["notifications@github.com", "redmine"],
-  "delete_subject_keywords": [" - task #", " - bug #"],
+  "delete_senders": ["notifications@github.com", "redmine", "linkedin", "google.com"],
+  "delete_subject_keywords": [" - task #", " - zahtev #", "backup of virtualmin"],
   "ai_instructions": "Keep everything from my clients at example.com."
 }
 ```
@@ -263,6 +264,7 @@ Plain bulk delete removes everything a query or folder matches, including the bi
 - Matching is a case-insensitive substring match that ignores diacritics and reads Serbian Cyrillic as Latin, so `racun` matches *Račun*, *eRačun* and *Рачун*.
 - `senders` is matched against the sender name and address, `subject_keywords` against the subject, `body_keywords` against the text preview.
 - `delete_senders` / `delete_subject_keywords` are the opposite: always marked DELETE without asking the AI (saves tokens). The protection lists still win over them.
+- The shipped file always deletes notifications from GitHub, Redmine (English and Serbian trackers: *Task, Bug, Feature, Support, Zahtev, Podrška, Incident, Održavanje*), SIEM alarms, Virtualmin backup reports, Hetzner traffic warnings, App Store Connect, UptimeRobot, HostedScan, Fiverr, Google (`google.com` senders), LinkedIn, Stripe notifications and Privredna komora / Akademija PKS. Remove any entry you want to keep. Bills, invoices, receipts and bank statements from these senders are still kept by the protection lists.
 - `ai_instructions` is extra guidance added to the model's prompt.
 - Use another file with `--rules my_rules.json`.
 
@@ -308,6 +310,8 @@ Apps Script stops after 6 minutes per run and has a daily Gmail quota (`Service 
 
 - Messages stay **unread** (everything is read with `BODY.PEEK`). Starred messages and messages with your own labels are always kept.
 - `run` moves DELETE messages to Gmail's Trash (recoverable for 30 days). Progress is saved after every batch to `gmail_imap_state.json`; press Ctrl+C and run the same command again to continue.
+- `run --delete-rules-only` goes through **all** matching mail again (ignoring saved progress) and trashes only what the always-delete lists match; no AI, nothing else changes. Use it after adding senders or subjects to `delete_senders` / `delete_subject_keywords`.
+- `mark-read` marks everything matching `--query` as read (`\Seen` flag) and deletes nothing — e.g. once the cleanup is done, to clear the unread counter. It can't be undone automatically: Gmail no longer knows which messages were unread.
 - Login uses a Gmail **app password** (Google account → Security → 2-Step Verification → App passwords), from `GMAIL_APP_PASSWORD` or typed at the prompt.
 
 ```bash
@@ -319,9 +323,10 @@ python gmail_imap.py --user you@gmail.com run                     # everything m
 python gmail_imap.py --user you@gmail.com --query "category:promotions older_than:1y" run --no-ai
 python gmail_imap.py --user you@gmail.com reset                   # forget saved progress for the query
 python gmail_imap.py --user you@gmail.com run --delete-rules-only # re-check all matching mail against the always-delete lists only (no AI)
+python gmail_imap.py --user you@gmail.com mark-read               # mark everything matching the query as read (deletes nothing)
 ```
 
-Shortcut: copy `.env.example` to `.env`, fill in `GMAIL_APP_PASSWORD` and `AI_API_KEY` (`.env` is git-ignored), then run `./gmail_cleanup.sh` (preview), `./gmail_cleanup.sh run --limit 200` or `./gmail_cleanup.sh run`. The script creates `.venv` and installs the requirements on first use.
+Shortcut: copy `.env.example` to `.env`, fill in `GMAIL_APP_PASSWORD` and `AI_API_KEY` (`.env` is git-ignored), then run `./gmail_cleanup.sh` (preview), `./gmail_cleanup.sh run --limit 200`, `./gmail_cleanup.sh run`, `./gmail_cleanup.sh run --delete-rules-only` or `./gmail_cleanup.sh mark-read`. The script creates `.venv` and installs the requirements on first use.
 
 Options: `--query` (Gmail search, default `is:unread`), `--batch` (messages per IMAP request, default 200), `--no-body` (AI sees sender + subject only), `--ignore-labels`, plus the AI options from the table above (`--no-ai`, `--ai-provider`, `--ai-model`, ...).
 

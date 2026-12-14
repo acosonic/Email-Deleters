@@ -321,6 +321,24 @@ def run(args, preview=False):
         print(f"Preview of {len(rows_keep) + len(rows_del)} messages in {time.time() - t0:.1f} s. Nothing was changed.")
 
 
+def mark_read(args):
+    """Mark every message matching the query as read (adds the \\Seen flag); nothing is moved or deleted."""
+    password = os.getenv("GMAIL_APP_PASSWORD") or getpass.getpass(f"App password for {args.user}: ")
+    imap = connect(args.user, password)
+    imap.select(quote(special_folder(imap, "\\All")))
+    uids = search_uids(imap, args.query)
+    print(f"Found {len(uids)} messages for '{args.query}'", flush=True)
+    done = 0
+    for i in range(0, len(uids), 500):
+        chunk = uids[i:i + 500]
+        typ, data = imap.uid("STORE", ",".join(str(u) for u in chunk), "+FLAGS.SILENT", "(\\Seen)")
+        if typ != "OK":
+            sys.exit(f"Marking as read failed: {data}")
+        done += len(chunk)
+        print(f"{done} of {len(uids)} marked as read", flush=True)
+    imap.logout()
+
+
 def main():
     p = argparse.ArgumentParser(description="Gmail cleanup over IMAP with protection rules and optional AI")
     p.add_argument("--user", required=True, help="Gmail address")
@@ -341,6 +359,8 @@ def main():
                    help="Re-check all matching mail against the always-delete lists only (no AI); the rest stays")
     ai_classifier.add_ai_args(r)
 
+    sub.add_parser("mark-read", help="Mark every message matching --query as read; nothing is deleted")
+
     st = sub.add_parser("reset", help="Forget saved progress for this query")
 
     args = p.parse_args()
@@ -349,6 +369,9 @@ def main():
         all_state.pop(args.query, None)
         save_state(args.state, all_state, args.query, {"done": [], "kept": 0, "trashed": 0})
         print(f"Progress for '{args.query}' cleared.")
+        return
+    if args.cmd == "mark-read":
+        mark_read(args)
         return
     run(args, preview=(args.cmd == "preview"))
 
